@@ -189,7 +189,7 @@ def extract_solution(solution_str: str, method: str = 'comprehensive') -> Option
     return final_answer
 
 def compute_score(solution_str: str, ground_truth: str, 
-                  method: str = 'flexible', format_score: float = 0.00, 
+                  method: str = 'flexible', format_score: float = 0.50, 
                   score: float = 1.0) -> float:
     """Evaluate the score of a solution.
     
@@ -256,16 +256,26 @@ def evaluate_dataframe(df_path: str) -> pd.DataFrame:
         df = df.iloc[:-1]  # Remove the last row
         
     answer_list = []
+    partial_match_list = []
+    
     for response, answer in zip(df['responses'].tolist(), df['reward_model'].tolist()):
         flag = False
+        partial_flag = False
+        
         for ans in answer['ground_truth']:
-            if compute_score(response[0], ans) == 1.0:
+            score = compute_score(response[0], ans, format_score=0.50)
+            if score == 1.0:
                 flag = True
                 break
+            elif score == 0.50:  # format_score를 받은 경우 (부분 매치)
+                partial_flag = True
+        
         answer_list.append(flag)
+        partial_match_list.append(partial_flag)
     
     # Add evaluation results
     df['answer'] = answer_list
+    df['partial_match'] = partial_match_list  # format_score 받은 경우
     df['source_file'] = df['source_file'].apply(lambda x: x.split('/')[-1])
     
     return df
@@ -276,7 +286,13 @@ def print_evaluation_results(df: pd.DataFrame) -> None:
     Args:
         df: Dataframe containing evaluation results
     """
+    print("EM Scores by source file:")
     print(df.groupby('source_file')['answer'].mean())
+    print("\nPartial Match Scores by source file:")
+    print(df.groupby('source_file')['partial_match'].mean())
+    print("\nOverall EM Score:", df['answer'].mean())
+    print("Overall Partial Match Score:", df['partial_match'].mean())
+    print("\nSample data:")
     print(df.iloc[0].to_dict())
 
 def main(file_path: str, output_path: str) -> None:

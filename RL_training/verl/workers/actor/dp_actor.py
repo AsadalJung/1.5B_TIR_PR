@@ -200,6 +200,35 @@ class DataParallelPPOActor(BasePPOActor):
 
         return log_probs
 
+    def _extract_prompt_indices(self, data: DataProto, micro_batch_size: int, batch_start_idx: int = 0):
+        """RATT 샘플링 모드에서 프롬프트 인덱스를 추출한다."""
+        use_ratt_sampling = hasattr(data, 'non_tensor_batch') and 'uid' in data.non_tensor_batch
+        if not use_ratt_sampling:
+            return None
+            
+        try:
+            if 'supporting_facts' in data.non_tensor_batch:
+                supporting_facts_list = data.non_tensor_batch['supporting_facts']
+                
+                # 현재 마이크로배치에 해당하는 supporting_facts 추출
+                batch_end_idx = batch_start_idx + micro_batch_size
+                current_supporting_facts = supporting_facts_list[batch_start_idx:batch_end_idx]
+                
+                # supporting_facts에서 original_prompt_id 추출
+                prompt_ids = []
+                for facts_meta in current_supporting_facts:
+                    if isinstance(facts_meta, dict) and 'original_prompt_id' in facts_meta:
+                        prompt_ids.append(facts_meta['original_prompt_id'])
+                    else:
+                        # fallback: 순차적 할당
+                        prompt_ids.append(0)
+                
+                return torch.tensor(prompt_ids, dtype=torch.long)
+        except Exception as e:
+            print(f"⚠️  RATT prompt index extraction failed: {e}, using fallback")
+            
+        return None
+
     def update_policy(self, data: DataProto):
         # make sure we are in training mode
         self.actor_module.train()
@@ -229,39 +258,60 @@ class DataParallelPPOActor(BasePPOActor):
 
             self.actor_optimizer.zero_grad()
 
-            for data in micro_batches:
-                data = data.cuda()  # actor device is cpu when using offload
-                responses = data['responses']
+            # 마이크로배치별 인덱스 계산을 위한 변수
+            current_micro_batch_start = 0
+
+            for micro_batch_data in micro_batches:
+                micro_batch_data = micro_batch_data.cuda()  # actor device is cpu when using offload
+                responses = micro_batch_data['responses']
                 response_length = responses.size(1)
-                attention_mask = data['attention_mask']
+                attention_mask = micro_batch_data['attention_mask']
                 response_mask = attention_mask[:, -response_length:]
-                old_log_prob = data['old_log_probs']
-                advantages = data['advantages']
+                old_log_prob = micro_batch_data['old_log_probs']
+                advantages = micro_batch_data['advantages']
+
+                # RATT 샘플링 활성화 시 프롬프트 인덱스 추출
+                current_micro_batch_size = len(responses)
+                prompt_indices = self._extract_prompt_indices(
+                    data, 
+                    micro_batch_size=current_micro_batch_size,
+                    batch_start_idx=current_micro_batch_start
+                )
+                if prompt_indices is not None:
+                    prompt_indices = prompt_indices.cuda()
 
                 clip_ratio = self.config.clip_ratio
                 entropy_coeff = self.config.entropy_coeff
 
                 # all return: (bsz, response_length)
-                entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature)
+                entropy, log_prob = self._forward_micro_batch(micro_batch=micro_batch_data, temperature=temperature)
 
                 pg_loss, pg_clipfrac, ppo_kl = core_algos.compute_policy_loss(old_log_prob=old_log_prob,
                                                                               log_prob=log_prob,
                                                                               advantages=advantages,
                                                                               eos_mask=response_mask,
-                                                                              cliprange=clip_ratio)
-                # compute entropy loss from entropy
-                entropy_loss = verl_F.masked_mean(entropy, response_mask)
+                                                                              cliprange=clip_ratio,
+                                                                              prompt_indices=prompt_indices)
+                # RATT 샘플링 균형 손실 적용
+                if prompt_indices is not None:
+                    entropy_loss = verl_F.masked_mean_ratt_balanced(entropy, response_mask, prompt_indices)
+                else:
+                    entropy_loss = verl_F.masked_mean(entropy, response_mask)
 
                 # compute policy loss
                 policy_loss = pg_loss - entropy_loss * entropy_coeff
 
                 if self.config.use_kl_loss:
-                    ref_log_prob = data['ref_log_prob']
+                    ref_log_prob = micro_batch_data['ref_log_prob']
                     # compute kl loss
                     kld = core_algos.kl_penalty(logprob=log_prob,
                                                 ref_logprob=ref_log_prob,
                                                 kl_penalty=self.config.kl_loss_type)
-                    kl_loss = masked_mean(kld, response_mask)
+                    # KL 손실에도 균형 손실 적용
+                    if prompt_indices is not None:
+                        kl_loss = verl_F.masked_mean_ratt_balanced(kld, response_mask, prompt_indices)
+                    else:
+                        kl_loss = masked_mean(kld, response_mask)
 
                     policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
                     metrics['actor/kl_loss'] = kl_loss.detach().item()
@@ -269,10 +319,13 @@ class DataParallelPPOActor(BasePPOActor):
 
                 if self.config.use_dynamic_bsz:
                     # relative to the dynamic bsz
-                    loss = policy_loss * (len(data) / self.config.ppo_mini_batch_size)
+                    loss = policy_loss * (len(micro_batch_data) / self.config.ppo_mini_batch_size)
                 else:
                     loss = policy_loss / self.gradient_accumulation
                 loss.backward()
+
+                # 다음 마이크로배치를 위한 인덱스 업데이트
+                current_micro_batch_start += current_micro_batch_size
 
                 data = {
                     'actor/entropy_loss': entropy_loss.detach().item(),
@@ -281,9 +334,10 @@ class DataParallelPPOActor(BasePPOActor):
                     'actor/ppo_kl': ppo_kl.detach().item(),
                 }
                 append_to_dict(metrics, data)
-
+                
             grad_norm = self._optimizer_step()
             data = {'actor/grad_norm': grad_norm.detach().item()}
             append_to_dict(metrics, data)
         self.actor_optimizer.zero_grad()
         return metrics
+                

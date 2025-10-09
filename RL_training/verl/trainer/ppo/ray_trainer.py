@@ -562,6 +562,7 @@ class RayPPOTrainer(object):
 
         # 1. Check total batch size for data correctness
         real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
+        
         assert real_train_batch_size % n_gpus == 0, \
             f"real_train_batch_size ({real_train_batch_size}) must be divisible by total n_gpus ({n_gpus})."
 
@@ -643,7 +644,9 @@ class RayPPOTrainer(object):
                                          max_prompt_length=self.config.data.max_prompt_length,
                                          filter_prompts=True,
                                          return_raw_chat=self.config.data.get('return_raw_chat', False),
-                                         truncation='error')
+                                         truncation='error',
+                                         add_gold_sequence=self.config.data.get('add_gold_sequence', False),
+                                         gold_response_key=self.config.data.get('gold_response_key', 'gold_response'))
         # use sampler for better ckpt resume
         if self.config.data.shuffle:
             train_dataloader_generator = torch.Generator()
@@ -813,6 +816,216 @@ class RayPPOTrainer(object):
             metric_dict[f'val/test_score/{data_source}'] = np.mean(rewards)
 
         return metric_dict
+
+    def _replace_with_gold_sequence(self, batch):
+        """점수 기반 골드 시퀀스 대체 로직"""
+        if not self.config.data.get('add_gold_sequence', False):
+            return batch
+
+        gold_tokens = batch.batch.get('gold_response_tokens', None)
+        has_gold = batch.non_tensor_batch.get('has_gold_sequence', None)
+        
+        if gold_tokens is None or has_gold is None:
+            return batch
+
+        responses = batch.batch['responses']
+        input_ids = batch.batch['input_ids']
+        position_ids = batch.batch['position_ids']
+        attention_mask = batch.batch['attention_mask']
+        prompts = batch.batch['prompts']
+        
+        # 골드 시퀀스 표시를 위한 플래그 배열 초기화
+        batch_size = responses.shape[0]
+        is_gold_sequence_flags = [False] * batch_size
+        batch.non_tensor_batch['is_gold_sequence_flags'] = np.array(is_gold_sequence_flags, dtype=object)
+        
+        # 그룹 정보 수집
+        use_ratt_sampling = self.config.actor_rollout_ref.rollout.get('use_ratt_sampling', False)
+        
+        if use_ratt_sampling and 'uid' in batch.non_tensor_batch:
+            # UID 기반 그룹 분석
+            uid_groups = {}  # {original_uid: [sequence_indices]}
+            uids = batch.non_tensor_batch['uid']
+            
+            for i, uid in enumerate(uids):
+                if uid not in uid_groups:
+                    uid_groups[uid] = []
+                uid_groups[uid].append(i)
+            
+            groups_info = []  # [(group_idx, sequence_indices)]
+            for group_idx, (uid, sequence_indices) in enumerate(uid_groups.items()):
+                if group_idx < len(has_gold) and has_gold[group_idx]:
+                    groups_info.append((group_idx, sequence_indices))
+        else:
+            # 기존 고정 그룹 크기 방식
+            n = self.config.actor_rollout_ref.rollout.n
+            num_groups = responses.shape[0] // n
+            
+            groups_info = []  # [(group_idx, sequence_indices)]
+            for i in range(num_groups):
+                group_start = i * n
+                group_end = (i + 1) * n
+                
+                # 그룹 내에서 골드가 있는지 확인
+                has_gold_in_group = False
+                gold_sample_idx = None
+                for j in range(group_start, group_end):
+                    if j < len(has_gold) and has_gold[j]:
+                        has_gold_in_group = True
+                        gold_sample_idx = j
+                        break
+                
+                if has_gold_in_group:
+                    sequence_indices = list(range(group_start, group_end))
+                    groups_info.append((gold_sample_idx, sequence_indices))
+        
+        # 각 그룹별로 점수 기반 골드 대체 수행
+        gold_replacement_count = 0
+        
+        for group_idx, sequence_indices in groups_info:
+            # 1. 현재 그룹의 생성된 시퀀스들의 점수 계산
+            group_responses = responses[sequence_indices]
+            group_input_ids = input_ids[sequence_indices]
+            group_attention_mask = attention_mask[sequence_indices]
+            
+            # 임시 배치 생성 (현재 그룹만)
+            temp_batch_dict = {}
+            for key, tensor in batch.batch.items():
+                if isinstance(tensor, torch.Tensor) and tensor.size(0) == batch_size:
+                    temp_batch_dict[key] = tensor[sequence_indices]
+                else:
+                    temp_batch_dict[key] = tensor
+            
+            from tensordict import TensorDict
+            temp_batch = DataProto()
+            temp_batch.batch = TensorDict(temp_batch_dict, batch_size=len(sequence_indices))
+            temp_batch.non_tensor_batch = {
+                key: (values[sequence_indices] if hasattr(values, '__len__') and len(values) == batch_size else values)
+                for key, values in batch.non_tensor_batch.items()
+            }
+            
+            # 생성된 시퀀스들 점수 계산
+            original_scores = self.reward_fn(temp_batch)
+            sequence_scores = original_scores.sum(-1)  # (group_size,)
+            
+            # 2. 골드 시퀀스 점수 계산
+            # 골드로 대체할 임시 시퀀스 생성 (첫 번째 시퀀스를 골드로 임시 대체)
+            temp_responses = group_responses.clone()
+            temp_input_ids = group_input_ids.clone()
+            temp_position_ids = batch.batch['position_ids'][sequence_indices].clone()
+            temp_attention_mask = group_attention_mask.clone()
+            temp_prompts = prompts[sequence_indices]
+            
+            # 첫 번째 시퀀스를 골드로 임시 대체
+            self._replace_single_sequence(0, group_idx, gold_tokens, temp_responses, temp_input_ids, 
+                                        temp_position_ids, temp_attention_mask, temp_prompts)
+            
+            # 골드 점수 계산용 임시 배치 생성
+            gold_batch_dict = {}
+            for key, tensor in temp_batch_dict.items():
+                if key in ['responses', 'input_ids', 'position_ids', 'attention_mask']:
+                    # 이미 위에서 temp_로 수정된 것들 사용
+                    if key == 'responses':
+                        gold_batch_dict[key] = temp_responses[:1]
+                    elif key == 'input_ids':
+                        gold_batch_dict[key] = temp_input_ids[:1]
+                    elif key == 'position_ids':
+                        gold_batch_dict[key] = temp_position_ids[:1]
+                    elif key == 'attention_mask':
+                        gold_batch_dict[key] = temp_attention_mask[:1]
+                else:
+                    # 다른 텐서들은 첫 번째 요소만 가져오기
+                    if isinstance(tensor, torch.Tensor) and tensor.size(0) > 1:
+                        gold_batch_dict[key] = tensor[:1]
+                    else:
+                        gold_batch_dict[key] = tensor
+            
+            gold_temp_batch = DataProto()
+            gold_temp_batch.batch = TensorDict(gold_batch_dict, batch_size=1)
+            gold_temp_batch.non_tensor_batch = {
+                key: (values[:1] if hasattr(values, '__len__') and len(values) >= 1 else values)
+                for key, values in temp_batch.non_tensor_batch.items()
+            }
+            
+            gold_scores = self.reward_fn(gold_temp_batch)
+            gold_score = gold_scores.sum(-1).item()  # 스칼라
+            
+            # 3. 점수 비교 및 대체 결정
+            max_generated_score = sequence_scores.max().item()
+            min_generated_score = sequence_scores.min().item()
+            
+            if max_generated_score >= gold_score:
+                continue
+            
+            # 4. 가장 낮은 점수 시퀀스를 골드로 대체
+            min_score_idx = sequence_scores.argmin().item()
+            actual_seq_idx = sequence_indices[min_score_idx]
+            
+            # 실제 골드 대체 수행
+            self._replace_single_sequence(actual_seq_idx, group_idx, gold_tokens, responses, input_ids, 
+                                        position_ids, attention_mask, prompts)
+            
+            # 골드 시퀀스 플래그 설정
+            is_gold_sequence_flags[actual_seq_idx] = True
+            gold_replacement_count += 1
+
+        # 배치 업데이트
+        batch.batch['responses'] = responses
+        batch.batch['input_ids'] = input_ids
+        batch.batch['position_ids'] = position_ids
+        batch.batch['attention_mask'] = attention_mask
+        
+        # 업데이트된 플래그 배열을 다시 저장
+        batch.non_tensor_batch['is_gold_sequence_flags'] = np.array(is_gold_sequence_flags, dtype=object)
+        
+        # 골드 대체 개수 정보를 배치에 저장 (나중에 서머리에서 사용)
+        batch.non_tensor_batch['gold_replacement_count'] = gold_replacement_count
+        
+        return batch
+
+    def _replace_single_sequence(self, seq_idx, gold_idx, gold_tokens, responses, input_ids, 
+                               position_ids, attention_mask, prompts):
+        """단일 시퀀스에 대한 골드 대체 로직"""
+        # 1. responses 대체 - gold_idx를 사용해서 올바른 골드 토큰 가져오기
+        responses[seq_idx] = gold_tokens[gold_idx]
+        
+        # 2. 새로운 input_ids 생성 (프롬프트 + 골드 응답)
+        prompt_tokens = prompts[seq_idx]
+        gold_resp = gold_tokens[gold_idx]
+        
+        # 프롬프트와 골드 응답 연결
+        combined_tokens = torch.cat([prompt_tokens, gold_resp])
+        
+        # 길이 맞추기
+        if combined_tokens.shape[0] > input_ids.shape[1]:
+            # 너무 길면 자르기
+            combined_tokens = combined_tokens[:input_ids.shape[1]]
+        elif combined_tokens.shape[0] < input_ids.shape[1]:
+            # 짧으면 패딩 추가
+            pad_len = input_ids.shape[1] - combined_tokens.shape[0]
+            pad_tokens = torch.full((pad_len,), self.tokenizer.pad_token_id, dtype=combined_tokens.dtype)
+            combined_tokens = torch.cat([combined_tokens, pad_tokens])
+                    
+        # 기존 1~2단계는 그대로 유지
+        input_ids[seq_idx] = combined_tokens
+
+        # 3. 새로운 attention_mask 생성 ― EOS(=pad)까지 1
+        pad_id = self.tokenizer.pad_token_id
+        non_pad_mask = (combined_tokens != pad_id)                 # pad 아닌 곳
+        first_np = non_pad_mask.nonzero(as_tuple=True)[0][0].item()  # 첫 non-pad 인덱스
+        tok_len  = non_pad_mask.sum().item()                         # 실제 토큰 수
+        eos_idx  = min(first_np + tok_len, combined_tokens.size(0)-1)  # EOS 위치
+
+        new_attention_mask = torch.zeros_like(combined_tokens, dtype=attention_mask.dtype)
+        new_attention_mask[first_np : eos_idx + 1] = 1   # ← 좌패딩 건너뛰고 EOS까지 1
+        attention_mask[seq_idx] = new_attention_mask
+
+        # 4. 새로운 position_ids 생성 (pad는 0, 첫 토큰+1부터 1, 2, ...)
+        first_np = (combined_tokens != pad_id).nonzero(as_tuple=True)[0][0]      # 첫 non-pad 인덱스
+        new_position_ids = torch.arange(combined_tokens.size(0), dtype=position_ids.dtype)
+        new_position_ids[:first_np + 1] = 0                   # 좌패딩 + 첫 토큰까지 0
+        new_position_ids[first_np + 1:] -= first_np           # 두 번째 토큰부터 1부터 재정렬
+        position_ids[seq_idx] = new_position_ids
 
     def init_workers(self):
         """Init resource pool and worker group"""
@@ -1005,8 +1218,9 @@ class RayPPOTrainer(object):
         # currently, we only support validation using the reward_function.
         
         if self.val_reward_fn is not None and self.config.trainer.get('val_before_train', True):
-            with open("/root/autodl-tmp/project/verl/full_content.txt", "a",encoding="utf-8") as f:
-                f.write(f"val before train:\n")
+            # with open("/root/autodl-tmp/project/verl/full_content.txt", "a",encoding="utf-8") as f:
+            #     f.write(f"val before train:\n")
+            print(f"val before train:")
             val_metrics = self._validate()
             
             pprint(f'Initial validation metrics: {val_metrics}')
@@ -1025,36 +1239,52 @@ class RayPPOTrainer(object):
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
 
                 # pop those keys for generation
+                # supporting_facts는 별도로 추가 (pop하지 않음)
                 gen_batch = batch.pop(batch_keys=['input_ids', 'attention_mask', 'position_ids'])
+                
+                # RATT sampling이 활성화된 경우 supporting_facts 및 ground_truth 별도 추가
+                if self.config.actor_rollout_ref.rollout.get('use_ratt_sampling', False):
+                    if 'supporting_facts' in batch.non_tensor_batch:
+                        gen_batch.non_tensor_batch['supporting_facts'] = batch.non_tensor_batch['supporting_facts']
+                    
+                    # ground_truth도 함께 전달 (점수 계산용)
+                    if 'ground_truth' in batch.non_tensor_batch:
+                        gen_batch.non_tensor_batch['ground_truth'] = batch.non_tensor_batch['ground_truth']
+                        print(f"✅ Found ground_truth directly")
+                    elif 'reward_model' in batch.non_tensor_batch:
+                        # reward_model 안에서 ground_truth 추출
+                        ground_truths = [rm.get('ground_truth', '') if isinstance(rm, dict) else '' 
+                                       for rm in batch.non_tensor_batch['reward_model']]
+                        gen_batch.non_tensor_batch['ground_truth'] = np.array(ground_truths, dtype=object)
+                        print(f"✅ Found ground_truth in reward_model")
+                    else:
+                        print(f"⚠️ No ground_truth found. Available keys: {list(batch.non_tensor_batch.keys())}")
 
                 with _timer('step', timing_raw):
                     # generate a batch
                     with _timer('gen', timing_raw):
                         gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch)
 
-                    if self.config.algorithm.adv_estimator == 'remax':
-                        with _timer('gen_max', timing_raw):
-                            gen_baseline_batch = deepcopy(gen_batch)
-                            gen_baseline_batch.meta_info['do_sample'] = False
-                            gen_baseline_output = self.actor_rollout_wg.generate_sequences(gen_baseline_batch)
-
-                            batch = batch.union(gen_baseline_output)
-                            reward_baseline_tensor = self.reward_fn(batch)
-                            reward_baseline_tensor = reward_baseline_tensor.sum(dim=-1)
-
-                            batch.pop(batch_keys=list(gen_baseline_output.batch.keys()))
-
-                            batch.batch['reward_baselines'] = reward_baseline_tensor
-
-                            del gen_baseline_batch, gen_baseline_output
-
-                    batch.non_tensor_batch['uid'] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))],
-                                                             dtype=object)
-                    # repeat to align with repeated responses in rollout
-                    batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
-                    batch = batch.union(gen_batch_output)
+                    # RATT 사용 여부에 따라 다른 처리
+                    use_ratt_sampling = self.config.actor_rollout_ref.rollout.get('use_ratt_sampling', False)
+                    
+                    if use_ratt_sampling:
+                        # RATT 모드: 기존 방식과 동일하게 처리 (배치 사이즈 고정)
+                        batch.non_tensor_batch['uid'] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object)
+                        batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                        batch = batch.union(gen_batch_output)
+                        
+                    else:
+                        # 기존 고정 repeat 방식
+                        batch.non_tensor_batch['uid'] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object)
+                        batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                        batch = batch.union(gen_batch_output)
+ 
+                    # 골드 시퀀스 대체 로직 
+                    batch = self._replace_with_gold_sequence(batch)
 
                     responses = batch.batch['responses']
+                    
                     response_length = responses.size(-1)
                     attention_mask = batch.batch['attention_mask']
                     response_mask = attention_mask[:, -response_length:]
@@ -1067,6 +1297,7 @@ class RayPPOTrainer(object):
                     # balance the number of valid tokens on each dp rank.
                     # Note that this breaks the order of data inside the batch.
                     # Please take care when you implement group based adv computation such as GRPO and rloo
+                                        
                     self._balance_batch(batch, metrics=metrics)
 
                     # compute global_valid tokens
@@ -1141,8 +1372,10 @@ class RayPPOTrainer(object):
                     # validate
                     if self.val_reward_fn is not None and self.config.trainer.test_freq > 0 and \
                         self.global_steps % self.config.trainer.test_freq == 0:
-                        with open("/root/autodl-tmp/project/verl/full_content.txt", "a",encoding="utf-8") as f:
-                            f.write(f"val at step {self.global_steps}:\n")
+                        # with open("/root/autodl-tmp/project/verl/full_content.txt", "a",encoding="utf-8") as f:
+                        #     f.write(f"val at step {self.global_steps}:\n")
+                        print(f"val at step {self.global_steps}:")
+                        
                         with _timer('testing', timing_raw):
                             val_metrics: dict = self._validate()
                         metrics.update(val_metrics)
@@ -1155,6 +1388,135 @@ class RayPPOTrainer(object):
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
                 metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
+                
+                # 배치 서머리 출력
+                total_sequences = len(batch.batch['responses']) if 'responses' in batch.batch else 0
+                gold_count = batch.non_tensor_batch.get('gold_replacement_count', 0)
+                
+                rollout_n = self.config.actor_rollout_ref.rollout.n
+                use_ratt_sampling = self.config.actor_rollout_ref.rollout.get('use_ratt_sampling', False)
+                
+                # 평균 점수 계산
+                if 'token_level_scores' in batch.batch:
+                    scores = batch.batch['token_level_scores'].sum(-1)
+                    avg_score = scores.mean().item()
+                    
+                    print(f"Batch Summary: {total_sequences} sequences, {gold_count} gold, avg score: {avg_score:.3f}")
+                    
+                    # 그룹별 분석 (RATT vs 일반 모드)
+                    if use_ratt_sampling and total_sequences > 0:
+                        # 프롬프트별 시퀀스 개수 계산 및 디버깅 출력 (항상 그룹별 출력)
+                        if 'uid' in batch.non_tensor_batch:
+                            uid_groups = {}
+                            uids = batch.non_tensor_batch['uid']
+                            for i, uid in enumerate(uids):
+                                if uid not in uid_groups:
+                                    uid_groups[uid] = []
+                                uid_groups[uid].append(i)
+                            
+                            # RATT 디버깅 플래그 읽기 (없을 수 있음)
+                            ratt_group_ids = batch.non_tensor_batch.get('ratt_group_ids', None)
+                            ratt_resampled_flags = batch.non_tensor_batch.get('ratt_group_resampled_flags', None)
+                            ratt_replaced_flags = batch.non_tensor_batch.get('ratt_replaced_flags', None)
+                            
+                            print(f"Groups ({len(uid_groups)} total), rollout.n={rollout_n}")
+                            
+                            for uid, indices in uid_groups.items():
+                                group_scores = [scores[i].item() for i in indices]
+                                max_score = max(group_scores) if group_scores else float('nan')
+                                
+                                # 그룹의 RATT 상태 추정: prompt_id 기반 플래그를 uid와 매핑하기 어렵다면, 해당 그룹 인덱스들의 flag에 OR
+                                was_resampled = False
+                                was_replaced = False
+                                if ratt_resampled_flags is not None and ratt_replaced_flags is not None:
+                                    for i in indices:
+                                        try:
+                                            if bool(ratt_resampled_flags[i]):
+                                                was_resampled = True
+                                            if bool(ratt_replaced_flags[i]):
+                                                was_replaced = True
+                                        except Exception:
+                                            pass
+                                
+                                status = []
+                                if was_resampled:
+                                    status.append('resampled')
+                                if was_replaced:
+                                    status.append('replaced')
+                                status_str = (', '.join(status)) if status else 'original'
+                                
+                                # 모든 그룹의 메타데이터 출력
+                                if indices:
+                                    first_idx = indices[0]
+                                    try:
+                                        # Supporting facts 출력
+                                        sf_info = "(not found)"
+                                        if 'supporting_facts' in batch.non_tensor_batch:
+                                            sf_array = batch.non_tensor_batch['supporting_facts']
+                                            if first_idx < len(sf_array):
+                                                try:
+                                                    sf = sf_array[first_idx]
+                                                    if isinstance(sf, dict):
+                                                        if 'supporting_facts' in sf:
+                                                            sf_titles = sf['supporting_facts'].get('title', [])
+                                                        else:
+                                                            sf_titles = sf.get('title', [])
+                                                        if sf_titles:
+                                                            sf_info = f"{sf_titles}"
+                                                        else:
+                                                            sf_info = "(none)"
+                                                    else:
+                                                        sf_info = f"{sf}"
+                                                except Exception as e:
+                                                    sf_info = f"(indexing error: {e})"
+                                        
+                                        # Ground truth 출력 
+                                        gt_info = "(not found)"
+                                        if 'ground_truth' in batch.non_tensor_batch:
+                                            gt_array = batch.non_tensor_batch['ground_truth']
+                                            if first_idx < len(gt_array):
+                                                try:
+                                                    gt = gt_array[first_idx]
+                                                    gt_info = f"{gt}"
+                                                except Exception as e:
+                                                    gt_info = f"(indexing error: {e})"
+                                        elif 'reward_model' in batch.non_tensor_batch:
+                                            rm_array = batch.non_tensor_batch['reward_model']
+                                            if first_idx < len(rm_array):
+                                                try:
+                                                    rm = rm_array[first_idx]
+                                                    if isinstance(rm, dict):
+                                                        gt = rm.get('ground_truth', '(not found)')
+                                                        gt_info = f"{gt}"
+                                                except Exception as e:
+                                                    gt_info = f"(rm indexing error: {e})"
+                                    except Exception as e:
+                                        sf_info = f"(error: {e})"
+                                        gt_info = f"(error: {e})"
+                                
+                                print(f"   Group {uid}: {len(indices)} sequences, max score: {max_score:.3f} [{status_str}]")
+                                print(f"     SF: {sf_info}")
+                                print(f"     GT: {gt_info}")
+                                print(f"     Scores: {[f'{s:.2f}' for s in group_scores]}")
+                                
+                    elif total_sequences > 0:
+                        # 일반 모드: rollout_n 기반 그룹 분석
+                        rollout_n = self.config.actor_rollout_ref.rollout.n
+                        num_groups = total_sequences // rollout_n
+                        
+                        print(f"Groups ({num_groups} total), rollout.n={rollout_n}")
+                        
+                        for group_idx in range(num_groups):
+                            group_start = group_idx * rollout_n
+                            group_end = (group_idx + 1) * rollout_n
+                            group_scores = [scores[i].item() for i in range(group_start, min(group_end, total_sequences))]
+                            max_score = max(group_scores) if group_scores else float('nan')
+                            
+                            print(f"   Group {group_idx}: {len(group_scores)} sequences, max score: {max_score:.3f}")
+                            print(f"     Scores: {[f'{s:.2f}' for s in group_scores]}")
+                                
+
+
 
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)

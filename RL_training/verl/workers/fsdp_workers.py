@@ -303,7 +303,7 @@ class ActorRolloutRefWorker(Worker):
             log_gpu_memory_usage('Before building vllm rollout', logger=None)
             local_path = copy_local_path_from_hdfs(self.config.model.path)
             if vllm_mode == 'customized':
-                if self.config.rollout.model = 'search':
+                if self.config.rollout.model == 'search':
                     rollout = vLLMRollout_Search(actor_module=self.actor_module_fsdp,
                                         config=self.config.rollout,
                                         tokenizer=self.tokenizer,

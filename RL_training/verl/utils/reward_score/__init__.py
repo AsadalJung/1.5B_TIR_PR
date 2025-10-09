@@ -33,7 +33,7 @@ def _default_compute_score(data_source, solution_str, ground_truth, extra_info=N
 
     elif data_source in ['HotpotQA']:
         from . import hotpotqa
-        res = hotpotqa.compute_score(solution_str, ground_truth)
+        res = hotpotqa.compute_score(solution_str, ground_truth, extra_info=extra_info)
         
     else:
         raise NotImplementedError

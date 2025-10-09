@@ -380,20 +380,26 @@ class DenseRetriever(BaseTextRetriever):
             self.index = cpu_index
             return
 
-        vectors_fp16 = self._reconstruct_as_fp16(cpu_index)
-        dim = vectors_fp16.shape[-1]
-        gpu_index = faiss.index_factory(dim, 'Flat', faiss.METRIC_INNER_PRODUCT)
-        co = faiss.GpuMultipleClonerOptions()
-        co.useFloat16 = True
-        co.shard = True
-        gpu_index = faiss.index_cpu_to_all_gpus(gpu_index, co)
-        if not gpu_index.is_trained:
-            gpu_index.train(vectors_fp16)
-        gpu_index.add(vectors_fp16)
-
-        del vectors_fp16
-
-        self.index = gpu_index
+        # GPU 인덱스로 강제 이동 - 메모리 충분함
+        logger.info("Moving index to GPU with optimized settings...")
+        try:
+            # GPU 리소스 설정 최적화
+            res = faiss.StandardGpuResources()
+            # 더 많은 GPU 메모리 할당 (기본값보다 증가)
+            res.setTempMemory(2 * 1024 * 1024 * 1024)  # 2GB temp memory
+            
+            # GPU 인덱스로 직접 변환
+            gpu_index = faiss.index_cpu_to_gpu(res, 0, cpu_index)
+            self.index = gpu_index
+            logger.info(f"Successfully moved index to GPU! Index type: {type(gpu_index)}")
+            
+            # CPU 인덱스 메모리 해제
+            del cpu_index
+            
+        except Exception as e:
+            logger.error(f"Failed to move index to GPU: {e}")
+            logger.info("Falling back to CPU index")
+            self.index = cpu_index
 
     @timer
     def _reconstruct_as_fp16(self, index):

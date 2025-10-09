@@ -138,4 +138,4 @@ async def retrieve_docs_endpoint(request: RetrieveRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("tests.run_retrieve_service:app", host="0.0.0.0", port=8000, log_config=LOGGING_CONFIG)
+    uvicorn.run("scripts.run_retrieval_server:app", host="0.0.0.0", port=8000, log_config=LOGGING_CONFIG)

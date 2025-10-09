@@ -120,6 +120,44 @@ def masked_mean(values, mask, axis=None):
     return (values * mask).sum(axis=axis) / mask.sum(axis=axis)
 
 
+def masked_mean_ratt_balanced(values, mask, prompt_indices, axis=None):
+    """
+    RATT 샘플링 모드에서 사용하는 균형잡힌 평균 계산: 프롬프트별 평균 → 배치 평균
+    
+    Args:
+        values: (batch_size, seq_len) - 손실 값들
+        mask: (batch_size, seq_len) - 마스크
+        prompt_indices: (batch_size,) - 각 시퀀스가 속한 프롬프트 ID
+        axis: 평균을 구할 축
+    
+    Returns:
+        균형잡힌 평균값 (프롬프트별 평균의 배치 평균)
+    """
+    if prompt_indices is None:
+        # RATT 샘플링이 비활성화된 경우 기존 방식 사용
+        return masked_mean(values, mask, axis)
+    
+    # 시퀀스별 평균 계산 (axis=-1로 시퀀스 차원 평균)
+    sequence_means = masked_mean(values, mask, axis=-1)  # (batch_size,)
+    
+    # 프롬프트별로 그룹화하여 평균 계산
+    unique_prompts = torch.unique(prompt_indices)
+    prompt_means = []
+    
+    for prompt_id in unique_prompts:
+        prompt_mask = (prompt_indices == prompt_id)
+        if prompt_mask.sum() > 0:
+            prompt_mean = sequence_means[prompt_mask].mean()
+            prompt_means.append(prompt_mean)
+    
+    if len(prompt_means) > 0:
+        # 프롬프트별 평균들의 배치 평균
+        return torch.stack(prompt_means).mean()
+    else:
+        # fallback
+        return masked_mean(values, mask, axis)
+
+
 def masked_var(values, mask, unbiased=True):
     """Compute variance of tensor with masked values."""
     mean = masked_mean(values, mask)

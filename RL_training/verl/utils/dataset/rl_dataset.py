@@ -65,11 +65,14 @@ class RLHFDataset(Dataset):
                  tokenizer: PreTrainedTokenizer,
                  prompt_key='prompt',
                  max_prompt_length=1024,
+                 max_response_length=8192,
                  filter_prompts=True,
                  cache_dir='~/.cache/verl/rlhf',
                  chat_template_func=None,
                  return_raw_chat=False,
-                 truncation='error'):
+                 truncation='error',
+                 add_gold_sequence=False,
+                 gold_response_key='gold_response'):
         if not isinstance(parquet_files, (List, ListConfig)):
             parquet_files = [parquet_files]
 
@@ -80,11 +83,16 @@ class RLHFDataset(Dataset):
 
         self.prompt_key = prompt_key
         self.max_prompt_length = max_prompt_length
+        self.max_response_length = max_response_length
         self.filter_prompts = filter_prompts
 
         self.return_raw_chat = return_raw_chat
         self.chat_template_func = chat_template_func
         self.truncation = truncation
+        
+        # 골드 시퀀스 추가 관련 설정
+        self.add_gold_sequence = add_gold_sequence
+        self.gold_response_key = gold_response_key
 
         # whether to store the dataset in state_dict()
         # default not store
@@ -159,6 +167,36 @@ class RLHFDataset(Dataset):
         # add index for each prompt
         index = row_dict.get("extra_info", {}).get("index", 0)
         row_dict["index"] = index
+        
+        # 골드 시퀀스 추가
+        if self.add_gold_sequence and self.gold_response_key in row_dict:
+            gold_response = row_dict[self.gold_response_key]
+            
+            # 빈 문자열이면 골드 시퀀스가 없는 것으로 처리
+            if not gold_response or not gold_response.strip():
+                # 빈 토큰 배열 생성 (패딩만으로 구성)
+                pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else self.tokenizer.eos_token_id
+                gold_tokens = [pad_token_id] * self.max_response_length
+                row_dict['gold_response_tokens'] = torch.tensor(gold_tokens, dtype=torch.long)
+                row_dict['has_gold_sequence'] = False
+            else:
+                # 골드 응답을 토큰화
+                gold_tokens = self.tokenizer.encode(gold_response, add_special_tokens=False)
+                # 마지막에 eos_token이 없으면 추가
+                eos_token_id = self.tokenizer.eos_token_id
+                if len(gold_tokens) == 0 or gold_tokens[-1] != eos_token_id:
+                    gold_tokens.append(eos_token_id)
+                # response_length에 맞게 패딩 (오른쪽 패딩)
+                if len(gold_tokens) < self.max_response_length:
+                    pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else eos_token_id
+                    gold_tokens = gold_tokens + [pad_token_id] * (self.max_response_length - len(gold_tokens))
+                else:
+                    gold_tokens = gold_tokens[:self.max_response_length]
+                
+                row_dict['gold_response_tokens'] = torch.tensor(gold_tokens, dtype=torch.long)
+                row_dict['has_gold_sequence'] = True
+        else:
+            row_dict['has_gold_sequence'] = False
 
         return row_dict
 
