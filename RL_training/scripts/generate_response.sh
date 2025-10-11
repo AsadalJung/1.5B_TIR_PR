@@ -6,8 +6,8 @@ python3 -m verl.trainer.main_generation \
     data.path=data/processed/all_test_data/test.parquet\
     data.prompt_key=prompt \
     data.n_samples=1 \
-    data.output_path=eval_result/SFT+GRPO+PR_result.parquet \
-    model.path=/workspace/jungheeyun/AutoCoA/RL_training/checkpoints/verl_grpo_hotpotqa/SFT+GRPO+PR/global_step_200/actor/huggingface  \
+    data.output_path=eval_result/SFT_result.parquet \
+    model.path=/workspace/jungheeyun/AutoCoA/SFT_training/sft-stage1_tbs32_lr5e-5_ep1.0/checkpoint-164  \
     +model.trust_remote_code=True \
     +rollout.model=search \
     rollout.temperature=0.6 \
