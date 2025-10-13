@@ -142,8 +142,8 @@ def check_search_token(text):
     return "", ""
 
 
-def normalize_title_for_ratt(title):
-    """RATT sampling용 타이틀 정규화 (hotpotqa.py와 동일)"""
+def normalize_title_for_otr(title):
+    """OTR(Optimal Truncation Resampling) sampling용 타이틀 정규화 (hotpotqa.py와 동일)"""
     if not title:
         return ""
     
@@ -176,7 +176,7 @@ def normalize_title_for_ratt(title):
     return normalized.strip()
 
 
-def extract_titles_from_search_results_ratt(solution_str):
+def extract_titles_from_search_results_otr(solution_str):
     """검색 결과에서 타이틀들을 추출합니다 (hotpotqa.py와 동일).
     
     Args:
@@ -320,11 +320,11 @@ def analyze_supporting_match_completeness(sequence, supporting_facts):
         required_titles = [required_titles]
     
     # 시퀀스에서 찾은 타이틀들
-    found_titles = extract_titles_from_search_results_ratt(sequence)
+    found_titles = extract_titles_from_search_results_otr(sequence)
     
     # 정규화
-    normalized_required = list(set([normalize_title_for_ratt(t) for t in required_titles]))
-    normalized_found = [normalize_title_for_ratt(t) for t in found_titles]
+    normalized_required = list(set([normalize_title_for_otr(t) for t in required_titles]))
+    normalized_found = [normalize_title_for_otr(t) for t in found_titles]
     
     # 매칭된 고유 타이틀들
     unique_matches = list(set(normalized_found) & set(normalized_required))
@@ -362,7 +362,7 @@ def find_optimal_truncation_point(sequence, supporting_facts, prompt_length, max
     required_titles = supporting_facts.get('title', [])
     if isinstance(required_titles, str):
         required_titles = [required_titles]
-    normalized_required = set([normalize_title_for_ratt(t) for t in required_titles])
+    normalized_required = set([normalize_title_for_otr(t) for t in required_titles])
     
     # 규칙: 시퀀스 내에서 '고유 매칭 수'의 최대값을 처음 달성한 지점에서 절단
     seen_required = set()
@@ -375,11 +375,11 @@ def find_optimal_truncation_point(sequence, supporting_facts, prompt_length, max
         
         # 전체 블록을 전달하여 파서가 포맷 차이에 덜 민감하도록 함
         result_text = match.group(0)
-        found_titles = extract_titles_from_search_results_ratt(result_text)
+        found_titles = extract_titles_from_search_results_otr(result_text)
         
         updated = False
         for title in found_titles:
-            normalized = normalize_title_for_ratt(title)
+            normalized = normalize_title_for_otr(title)
             if normalized in normalized_required and normalized not in seen_required:
                 seen_required.add(normalized)
                 updated = True
@@ -410,10 +410,10 @@ def find_optimal_truncation_point(sequence, supporting_facts, prompt_length, max
         return aligned_cut
 
 
-def new_ratt_resampling_logic(full_sequences, supporting_facts_list, ground_truths, prompt_lengths, score_threshold=1.0, rollout_n=5, max_search_nums=10):
-    """새로운 RATT 재샘플링 로직 - 1점 미만 그룹만 재샘플링"""
+def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truths, prompt_lengths, score_threshold=1.0, rollout_n=5, max_search_nums=10):
+    """새로운 OTR(Optimal Truncation Resampling) 재샘플링 로직 - 1점 미만 그룹만 재샘플링"""
     
-    # New RATT Logic: Analyzing sequences for resampling
+    # New OTR Logic: Analyzing sequences for resampling
     
     # 1단계: 점수 계산
     all_scores = score_sequences_simple(full_sequences, ground_truths, supporting_facts_list)
@@ -464,7 +464,7 @@ def new_ratt_resampling_logic(full_sequences, supporting_facts_list, ground_trut
                     required_titles = [req]
                 else:
                     required_titles = list(req)
-            normalized_required = set([normalize_title_for_ratt(t) for t in required_titles])
+            normalized_required = set([normalize_title_for_otr(t) for t in required_titles])
             
             def count_matches(seq_idx:int) -> int:
                 try:
@@ -472,8 +472,8 @@ def new_ratt_resampling_logic(full_sequences, supporting_facts_list, ground_trut
                     # 프롬프트 길이는 시퀀스별로 계산 필요
                     p_len = prompt_lengths[seq_idx] if seq_idx < len(prompt_lengths) else 0
                     response_only = seq[p_len:]
-                    found = extract_titles_from_search_results_ratt(response_only)
-                    normalized_found = [normalize_title_for_ratt(t) for t in found]
+                    found = extract_titles_from_search_results_otr(response_only)
+                    normalized_found = [normalize_title_for_otr(t) for t in found]
                     return len(set(normalized_found) & normalized_required)
                 except Exception:
                     return 0
@@ -731,11 +731,11 @@ class vLLMRollout(BaseRollout):
         self.tokenizer = tokenizer
         
         self.max_search_nums = config.get('max_search_nums', 10)
-        self.use_ratt_sampling = config.get('use_ratt_sampling', False)
+        self.use_otr_sampling = config.get('use_otr_sampling', False)  # Enable OTR (Optimal Truncation Resampling) mode when set.
         self.tensor_parallel_size = tensor_parallel_size  # DataProto chunk에서 사용
         
-        if self.use_ratt_sampling:
-            pass  # RATT Sampling enabled
+        if self.use_otr_sampling:
+            pass  # OTR Sampling enabled
     
     def _perform_batch_limited_search_resampling(self, groups_to_resample, current_n):
         """검색 제한을 적용한 배치 재샘플링 수행
@@ -1057,9 +1057,9 @@ class vLLMRollout(BaseRollout):
                 'n': 1  # if greedy, only 1 response
             }
 
-        # 🔧 검증 모드일 때 RATT sampling 비활성화
+        # 🔧 검증 모드일 때 OTR sampling 비활성화
         is_validation = prompts.meta_info.get('validate', False)
-        use_ratt_for_this_generation = self.use_ratt_sampling and not is_validation
+        use_otr_for_this_generation = self.use_otr_sampling and not is_validation
         
         # Validation/Training mode detection
 
@@ -1068,10 +1068,10 @@ class vLLMRollout(BaseRollout):
         with self.update_sampling_params(**kwargs):
             current_n = self.sampling_params.n
             
-            # RATT sampling을 위한 supporting_facts 및 ground_truth 추출 (current_n 사용)
+            # OTR sampling을 위한 supporting_facts 및 ground_truth 추출 (current_n 사용)
             supporting_facts_list = []
             ground_truth_list = []
-            if use_ratt_for_this_generation:
+            if use_otr_for_this_generation:
                 
                 # supporting_facts 추출
                 if 'supporting_facts' in prompts.non_tensor_batch:
@@ -1130,7 +1130,7 @@ class vLLMRollout(BaseRollout):
                         ground_truth_list.append(ground_truth)
             
             else:
-                # RATT sampling이 아닐 때는 빈 리스트로 초기화
+                # OTR sampling이 아닐 때는 빈 리스트로 초기화
                 supporting_facts_list = [{}] * (batch_size * current_n)
                 ground_truth_list = [""] * (batch_size * current_n)
             
@@ -1170,8 +1170,8 @@ class vLLMRollout(BaseRollout):
                         rebuilt_prefix_token_ids.append(idx_list[sample_idx])
                 current_prefix_list = self.tokenizer.batch_decode(rebuilt_prefix_token_ids, skip_special_tokens=False)
                 
-                # RATT 메타데이터 재빌드
-                if use_ratt_for_this_generation:
+                # OTR 메타데이터 재빌드
+                if use_otr_for_this_generation:
                     new_supporting_facts_list = []
                     new_ground_truth_list = []
                     for i in range(base_prompts):
@@ -1288,7 +1288,7 @@ class vLLMRollout(BaseRollout):
                 assembled_full_sequences.append(current_prefix_list[i] + response_str_list[i])
                 
                 # 2) per-prompt supporting_facts 및 ground_truth 정렬 수집
-                if use_ratt_for_this_generation and 'local_supporting_facts_per_prompt' in locals():
+                if use_otr_for_this_generation and 'local_supporting_facts_per_prompt' in locals():
                     if original_prompt_idx < len(local_supporting_facts_per_prompt):
                         sf_meta = local_supporting_facts_per_prompt[original_prompt_idx]
                         if isinstance(sf_meta, dict):
@@ -1317,17 +1317,17 @@ class vLLMRollout(BaseRollout):
                     pl = 0
                 assembled_prompt_lengths.append(pl)
         except Exception as _align_e:
-            print(f"[RATT] Assembly alignment failed: {type(_align_e).__name__}: {_align_e}")
+            print(f"[OTR] Assembly alignment failed: {type(_align_e).__name__}: {_align_e}")
         
-        # 새로운 RATT 로직 적용 (use_ratt_sampling이 True일 때만)
-        if use_ratt_for_this_generation and self.use_ratt_sampling:  # 🚫 RATT 임시 비활성화
+        # 새로운 OTR 로직 적용 (use_otr_sampling이 True일 때만)
+        if use_otr_for_this_generation and self.use_otr_sampling:  # 🚫 OTR 임시 비활성화
             # 🔧 supporting_facts_list와 response_str_list 길이 확인
             if len(supporting_facts_list) != len(response_str_list):
                 error_msg = f"CRITICAL ERROR: Length mismatch detected!\n"
                 error_msg += f"supporting_facts_list: {len(supporting_facts_list)}\n"
                 error_msg += f"response_str_list: {len(response_str_list)}\n"
                 error_msg += f"current_n: {current_n}\n"
-                error_msg += f"This indicates a bug in RATT metadata synchronization!"
+                error_msg += f"This indicates a bug in OTR metadata synchronization!"
                 
                 print(f"❌ {error_msg}")
                 raise ValueError(error_msg)
@@ -1366,7 +1366,7 @@ class vLLMRollout(BaseRollout):
             if 'assembled_ground_truths' in locals():
                 current_ground_truths = assembled_ground_truths
             
-            # 🆕 새로운 RATT 재샘플링 로직 적용 (프롬프트 길이 정보 포함)
+            # 🆕 새로운 OTR 재샘플링 로직 적용 (프롬프트 길이 정보 포함)
             prompt_lengths = []
             for i, facts_meta in enumerate(supporting_facts_list):
                 if isinstance(facts_meta, dict) and 'original_prompt_id' in facts_meta:
@@ -1377,7 +1377,7 @@ class vLLMRollout(BaseRollout):
                 else:
                     raise ValueError(f"Missing original_prompt_id in supporting_facts_list at index {i}: {facts_meta}")
             
-            groups_to_resample, final_sequences, final_supporting_facts = new_ratt_resampling_logic(
+            groups_to_resample, final_sequences, final_supporting_facts = new_otr_resampling_logic(
                 full_sequences=full_sequences,
                 supporting_facts_list=supporting_facts_list,
                 ground_truths=current_ground_truths,
@@ -1424,16 +1424,16 @@ class vLLMRollout(BaseRollout):
                         # 'no_change'인 경우 replaced_flags는 False로 유지됨
                     
                     # 재구성 이후 metadata를 위해 저장
-                    ratt_replaced_flags = replaced_flags_per_sequence
-                    ratt_group_resampled_map = resampled_group_flags
+                    otr_replaced_flags = replaced_flags_per_sequence
+                    otr_group_resampled_map = resampled_group_flags
                     
                 except Exception as e:
                     # Batch resampling failed, falling back to original sequences
-                    ratt_replaced_flags = [False] * len(final_sequences)
-                    ratt_group_resampled_map = {}
+                    otr_replaced_flags = [False] * len(final_sequences)
+                    otr_group_resampled_map = {}
             else:
-                ratt_replaced_flags = [False] * len(final_sequences)
-                ratt_group_resampled_map = {}
+                otr_replaced_flags = [False] * len(final_sequences)
+                otr_group_resampled_map = {}
             
             # 최종 결과를 response_str_list로 변환
             response_str_list = []
@@ -1461,7 +1461,7 @@ class vLLMRollout(BaseRollout):
                 current_prefix_list.append(current_prefix)
                 response_str_list.append(response_str)
             
-            # New RATT completed
+            # New OTR completed
             
             full_content = []
             for response_str, current_prefix in zip(response_str_list, current_prefix_list):
@@ -1516,12 +1516,12 @@ class vLLMRollout(BaseRollout):
                 # log_probs = pad_sequence_to_length(log_probs, self.config.response_length, self.pad_token_id)
             
             
-            # 배치 크기 조정 (RATT/비-RATT 공통 - 그룹 사이즈 동일)
+            # 배치 크기 조정 (OTR/비-OTR 공통 - 그룹 사이즈 동일)
             actual_batch_size = len(response)
             original_batch_size = idx.size(0)
             
             if actual_batch_size != original_batch_size:
-                # 균등 분배 (RATT와 일반 모드 동일)
+                # 균등 분배 (OTR와 일반 모드 동일)
                 sequences_per_prompt = actual_batch_size // original_batch_size
                 idx = idx.repeat_interleave(sequences_per_prompt, dim=0)
                 attention_mask = attention_mask.repeat_interleave(sequences_per_prompt, dim=0)
@@ -1557,20 +1557,20 @@ class vLLMRollout(BaseRollout):
                 },
                 batch_size=batch_size)
             
-            # 🔖 RATT 디버깅용 non-tensor 플래그 구성 (시퀀스 길이와 정렬)
-            ratt_group_ids = []
-            ratt_group_resampled_flags = []
+            # 🔖 OTR 디버깅용 non-tensor 플래그 구성 (시퀀스 길이와 정렬)
+            otr_group_ids = []
+            otr_group_resampled_flags = []
             for i, facts_meta in enumerate(supporting_facts_list):
                 if isinstance(facts_meta, dict) and 'original_prompt_id' in facts_meta:
                     gid = facts_meta['original_prompt_id']
                 else:
                     gid = 0
-                ratt_group_ids.append(gid)
+                otr_group_ids.append(gid)
                 # group index는 groups_to_resample의 순번이 아니라 prompt_id 기반이므로 매핑
                 # resampled 여부는 prompt_id가 key인 맵에서 조회
-                ratt_group_resampled_flags.append(bool(ratt_group_resampled_map.get(gid, False)))
+                otr_group_resampled_flags.append(bool(otr_group_resampled_map.get(gid, False)))
         
-        # Fallback: Non-RATT 경로에서 배치 미구성 시 공통 배치 빌드
+        # Fallback: Non-OTR 경로에서 배치 미구성 시 공통 배치 빌드
         if 'batch' not in locals():
             full_content = []
             for response_str, current_prefix in zip(response_str_list, current_prefix_list):
@@ -1637,14 +1637,14 @@ class vLLMRollout(BaseRollout):
         if self.config.free_cache_engine:
             self.inference_engine.free_cache_engine()
         
-        # 🔖 RATT 디버깅 정보를 non_tensor_batch에 포함
+        # 🔖 OTR 디버깅 정보를 non_tensor_batch에 포함
         result_proto = DataProto(batch=batch)
         try:
             import numpy as _np
             result_proto.non_tensor_batch = {
-                'ratt_replaced_flags': _np.array(ratt_replaced_flags if 'ratt_replaced_flags' in locals() else [False]*batch_size, dtype=object),
-                'ratt_group_ids': _np.array(ratt_group_ids if 'ratt_group_ids' in locals() else [0]*batch_size, dtype=object),
-                'ratt_group_resampled_flags': _np.array(ratt_group_resampled_flags if 'ratt_group_resampled_flags' in locals() else [False]*batch_size, dtype=object)
+                'otr_replaced_flags': _np.array(otr_replaced_flags if 'otr_replaced_flags' in locals() else [False]*batch_size, dtype=object),
+                'otr_group_ids': _np.array(otr_group_ids if 'otr_group_ids' in locals() else [0]*batch_size, dtype=object),
+                'otr_group_resampled_flags': _np.array(otr_group_resampled_flags if 'otr_group_resampled_flags' in locals() else [False]*batch_size, dtype=object)
             }
         except Exception:
             result_proto.non_tensor_batch = {}

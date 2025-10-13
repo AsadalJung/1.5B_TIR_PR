@@ -840,9 +840,9 @@ class RayPPOTrainer(object):
         batch.non_tensor_batch['is_gold_sequence_flags'] = np.array(is_gold_sequence_flags, dtype=object)
         
         # 그룹 정보 수집
-        use_ratt_sampling = self.config.actor_rollout_ref.rollout.get('use_ratt_sampling', False)
+        use_otr_sampling = self.config.actor_rollout_ref.rollout.get('use_otr_sampling', False)
         
-        if use_ratt_sampling and 'uid' in batch.non_tensor_batch:
+        if use_otr_sampling and 'uid' in batch.non_tensor_batch:
             # UID 기반 그룹 분석
             uid_groups = {}  # {original_uid: [sequence_indices]}
             uids = batch.non_tensor_batch['uid']
@@ -1242,8 +1242,8 @@ class RayPPOTrainer(object):
                 # supporting_facts는 별도로 추가 (pop하지 않음)
                 gen_batch = batch.pop(batch_keys=['input_ids', 'attention_mask', 'position_ids'])
                 
-                # RATT sampling이 활성화된 경우 supporting_facts 및 ground_truth 별도 추가
-                if self.config.actor_rollout_ref.rollout.get('use_ratt_sampling', False):
+                # OTR sampling이 활성화된 경우 supporting_facts 및 ground_truth 별도 추가
+                if self.config.actor_rollout_ref.rollout.get('use_otr_sampling', False):
                     if 'supporting_facts' in batch.non_tensor_batch:
                         gen_batch.non_tensor_batch['supporting_facts'] = batch.non_tensor_batch['supporting_facts']
                     
@@ -1265,11 +1265,11 @@ class RayPPOTrainer(object):
                     with _timer('gen', timing_raw):
                         gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch)
 
-                    # RATT 사용 여부에 따라 다른 처리
-                    use_ratt_sampling = self.config.actor_rollout_ref.rollout.get('use_ratt_sampling', False)
+                    # OTR 사용 여부에 따라 다른 처리
+                    use_otr_sampling = self.config.actor_rollout_ref.rollout.get('use_otr_sampling', False)
                     
-                    if use_ratt_sampling:
-                        # RATT 모드: 기존 방식과 동일하게 처리 (배치 사이즈 고정)
+                    if use_otr_sampling:
+                        # OTR 모드: 기존 방식과 동일하게 처리 (배치 사이즈 고정)
                         batch.non_tensor_batch['uid'] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object)
                         batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
                         batch = batch.union(gen_batch_output)
@@ -1394,7 +1394,7 @@ class RayPPOTrainer(object):
                 gold_count = batch.non_tensor_batch.get('gold_replacement_count', 0)
                 
                 rollout_n = self.config.actor_rollout_ref.rollout.n
-                use_ratt_sampling = self.config.actor_rollout_ref.rollout.get('use_ratt_sampling', False)
+                use_otr_sampling = self.config.actor_rollout_ref.rollout.get('use_otr_sampling', False)
                 
                 # 평균 점수 계산
                 if 'token_level_scores' in batch.batch:
@@ -1403,8 +1403,8 @@ class RayPPOTrainer(object):
                     
                     print(f"Batch Summary: {total_sequences} sequences, {gold_count} gold, avg score: {avg_score:.3f}")
                     
-                    # 그룹별 분석 (RATT vs 일반 모드)
-                    if use_ratt_sampling and total_sequences > 0:
+                    # 그룹별 분석 (OTR vs 일반 모드)
+                    if use_otr_sampling and total_sequences > 0:
                         # 프롬프트별 시퀀스 개수 계산 및 디버깅 출력 (항상 그룹별 출력)
                         if 'uid' in batch.non_tensor_batch:
                             uid_groups = {}
@@ -1414,10 +1414,10 @@ class RayPPOTrainer(object):
                                     uid_groups[uid] = []
                                 uid_groups[uid].append(i)
                             
-                            # RATT 디버깅 플래그 읽기 (없을 수 있음)
-                            ratt_group_ids = batch.non_tensor_batch.get('ratt_group_ids', None)
-                            ratt_resampled_flags = batch.non_tensor_batch.get('ratt_group_resampled_flags', None)
-                            ratt_replaced_flags = batch.non_tensor_batch.get('ratt_replaced_flags', None)
+                            # OTR 디버깅 플래그 읽기 (없을 수 있음)
+                            otr_group_ids = batch.non_tensor_batch.get('otr_group_ids', None)
+                            otr_resampled_flags = batch.non_tensor_batch.get('otr_group_resampled_flags', None)
+                            otr_replaced_flags = batch.non_tensor_batch.get('otr_replaced_flags', None)
                             
                             print(f"Groups ({len(uid_groups)} total), rollout.n={rollout_n}")
                             
@@ -1425,15 +1425,15 @@ class RayPPOTrainer(object):
                                 group_scores = [scores[i].item() for i in indices]
                                 max_score = max(group_scores) if group_scores else float('nan')
                                 
-                                # 그룹의 RATT 상태 추정: prompt_id 기반 플래그를 uid와 매핑하기 어렵다면, 해당 그룹 인덱스들의 flag에 OR
+                                # 그룹의 OTR 상태 추정: prompt_id 기반 플래그를 uid와 매핑하기 어렵다면, 해당 그룹 인덱스들의 flag에 OR
                                 was_resampled = False
                                 was_replaced = False
-                                if ratt_resampled_flags is not None and ratt_replaced_flags is not None:
+                                if otr_resampled_flags is not None and otr_replaced_flags is not None:
                                     for i in indices:
                                         try:
-                                            if bool(ratt_resampled_flags[i]):
+                                            if bool(otr_resampled_flags[i]):
                                                 was_resampled = True
-                                            if bool(ratt_replaced_flags[i]):
+                                            if bool(otr_replaced_flags[i]):
                                                 was_replaced = True
                                         except Exception:
                                             pass

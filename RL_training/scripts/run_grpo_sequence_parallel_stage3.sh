@@ -3,7 +3,7 @@ set -x
 export VLLM_ATTENTION_BACKEND=XFORMERS
 export CUDA_VISIBLE_DEVICES=4,5,6,7
 export WANDB_API_KEY=578ed3160a5c29138d67638292f312cefa62a212
-# sft + grpo (no gold sequence, no partial reward, no ratt sampling)
+# sft + grpo (no gold sequence, no partial reward, no OTR sampling)
 python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_files=data/processed/hotpot_qa/CoA_data_5k_converted_gold.parquet \
@@ -37,14 +37,14 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.n=5 \
     actor_rollout_ref.rollout.max_num_seqs=512 \
     actor_rollout_ref.rollout.disable_log_stats=True \
-    +actor_rollout_ref.rollout.use_ratt_sampling=True \
+    +actor_rollout_ref.rollout.use_otr_sampling=True \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2 \
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
     algorithm.kl_ctrl.kl_coef=0.001 \
     trainer.critic_warmup=0 \
     trainer.logger=['console','wandb'] \
     trainer.project_name='verl_grpo_hotpotqa' \
-    trainer.experiment_name='SFT+GRPO+PR+RATT' \
+    trainer.experiment_name='SFT+GRPO+PR+OTR' \
     trainer.n_gpus_per_node=4 \
     trainer.nnodes=1 \
     +trainer.use_observation_mask=True \

@@ -201,9 +201,9 @@ class DataParallelPPOActor(BasePPOActor):
         return log_probs
 
     def _extract_prompt_indices(self, data: DataProto, micro_batch_size: int, batch_start_idx: int = 0):
-        """RATT 샘플링 모드에서 프롬프트 인덱스를 추출한다."""
-        use_ratt_sampling = hasattr(data, 'non_tensor_batch') and 'uid' in data.non_tensor_batch
-        if not use_ratt_sampling:
+        """OTR(Optimal Truncation Resampling) 샘플링 모드에서 프롬프트 인덱스를 추출한다."""
+        use_otr_sampling = hasattr(data, 'non_tensor_batch') and 'uid' in data.non_tensor_batch
+        if not use_otr_sampling:
             return None
             
         try:
@@ -225,7 +225,7 @@ class DataParallelPPOActor(BasePPOActor):
                 
                 return torch.tensor(prompt_ids, dtype=torch.long)
         except Exception as e:
-            print(f"⚠️  RATT prompt index extraction failed: {e}, using fallback")
+            print(f"⚠️  OTR prompt index extraction failed: {e}, using fallback")
             
         return None
 
@@ -270,7 +270,7 @@ class DataParallelPPOActor(BasePPOActor):
                 old_log_prob = micro_batch_data['old_log_probs']
                 advantages = micro_batch_data['advantages']
 
-                # RATT 샘플링 활성화 시 프롬프트 인덱스 추출
+                # OTR 샘플링 활성화 시 프롬프트 인덱스 추출
                 current_micro_batch_size = len(responses)
                 prompt_indices = self._extract_prompt_indices(
                     data, 
@@ -292,9 +292,9 @@ class DataParallelPPOActor(BasePPOActor):
                                                                               eos_mask=response_mask,
                                                                               cliprange=clip_ratio,
                                                                               prompt_indices=prompt_indices)
-                # RATT 샘플링 균형 손실 적용
+                # OTR 샘플링 균형 손실 적용
                 if prompt_indices is not None:
-                    entropy_loss = verl_F.masked_mean_ratt_balanced(entropy, response_mask, prompt_indices)
+                    entropy_loss = verl_F.masked_mean_otr_balanced(entropy, response_mask, prompt_indices)
                 else:
                     entropy_loss = verl_F.masked_mean(entropy, response_mask)
 
@@ -309,7 +309,7 @@ class DataParallelPPOActor(BasePPOActor):
                                                 kl_penalty=self.config.kl_loss_type)
                     # KL 손실에도 균형 손실 적용
                     if prompt_indices is not None:
-                        kl_loss = verl_F.masked_mean_ratt_balanced(kld, response_mask, prompt_indices)
+                        kl_loss = verl_F.masked_mean_otr_balanced(kld, response_mask, prompt_indices)
                     else:
                         kl_loss = masked_mean(kld, response_mask)
 

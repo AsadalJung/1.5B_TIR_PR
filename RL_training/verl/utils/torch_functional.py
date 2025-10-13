@@ -120,9 +120,9 @@ def masked_mean(values, mask, axis=None):
     return (values * mask).sum(axis=axis) / mask.sum(axis=axis)
 
 
-def masked_mean_ratt_balanced(values, mask, prompt_indices, axis=None):
+def masked_mean_otr_balanced(values, mask, prompt_indices, axis=None):
     """
-    RATT 샘플링 모드에서 사용하는 균형잡힌 평균 계산: 프롬프트별 평균 → 배치 평균
+    OTR(Optimal Truncation Resampling) 샘플링 모드에서 사용하는 균형잡힌 평균 계산: 프롬프트별 평균 → 배치 평균
     
     Args:
         values: (batch_size, seq_len) - 손실 값들
@@ -134,7 +134,7 @@ def masked_mean_ratt_balanced(values, mask, prompt_indices, axis=None):
         균형잡힌 평균값 (프롬프트별 평균의 배치 평균)
     """
     if prompt_indices is None:
-        # RATT 샘플링이 비활성화된 경우 기존 방식 사용
+        # OTR 샘플링이 비활성화된 경우 기존 방식 사용
         return masked_mean(values, mask, axis)
     
     # 시퀀스별 평균 계산 (axis=-1로 시퀀스 차원 평균)
