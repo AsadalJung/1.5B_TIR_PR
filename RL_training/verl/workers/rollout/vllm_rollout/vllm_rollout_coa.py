@@ -51,7 +51,7 @@ import time
 import asyncio
 import httpx
 
-BASE_URL = "http://localhost:8001/retrieve"
+BASE_URL = "http://localhost:8000/retrieve"
 
 # Call tool function
 def do_retrevial(text, top_k=3, return_score=True):
@@ -731,11 +731,7 @@ class vLLMRollout(BaseRollout):
         self.tokenizer = tokenizer
         
         self.max_search_nums = config.get('max_search_nums', 10)
-        requested_use_otr = config.get('use_otr_sampling', False)
-        # NOTE: OTR 재샘플링은 현재 비용 문제로 비활성화된다.
-        self.use_otr_sampling = False
-        if requested_use_otr:
-            print("[OTR] OTR sampling 요청이 있었지만 현재는 비활성화되어 있습니다.")
+        self.use_otr_sampling = config.get('use_otr_sampling', False)  # Enable OTR (Optimal Truncation Resampling) mode when set.
         self.tensor_parallel_size = tensor_parallel_size  # DataProto chunk에서 사용
         
         if self.use_otr_sampling:
