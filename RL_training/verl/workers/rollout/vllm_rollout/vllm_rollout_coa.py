@@ -488,17 +488,17 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
                     break
             
             if all_zero_group:
-                # 모두 0점인 그룹: 원래 프롬프트로부터 다시 샘플링
-                best_seq_idx = sequence_indices[0]
+                # 모든 후보가 0점인 그룹은 재샘플링을 생략하여 불필요한 비용을 줄인다.
+                continue
+
+            # 2) 점수 > 0 이면서 매칭 수 최대인 후보 우선, 동점 시 점수 높은 순
+            positive_candidates = [(seq_idx, score, match_counts.get(seq_idx, 0)) for seq_idx, score in group_scores if score > 0.0]
+            if positive_candidates:
+                best_seq_idx = max(positive_candidates, key=lambda x: (x[2], x[1]))[0]
             else:
-                # 2) 점수 > 0 이면서 매칭 수 최대인 후보 우선, 동점 시 점수 높은 순
-                positive_candidates = [(seq_idx, score, match_counts.get(seq_idx, 0)) for seq_idx, score in group_scores if score > 0.0]
-                if positive_candidates:
-                    best_seq_idx = max(positive_candidates, key=lambda x: (x[2], x[1]))[0]
-                else:
-                    # 폴백: 매칭 수 최대 → 동률 시 점수 큰 순
-                    by_match = max(group_scores, key=lambda x: (match_counts.get(x[0], 0), x[1]))
-                    best_seq_idx = by_match[0]
+                # 폴백: 매칭 수 최대 → 동률 시 점수 큰 순
+                by_match = max(group_scores, key=lambda x: (match_counts.get(x[0], 0), x[1]))
+                best_seq_idx = by_match[0]
             
             best_sequence = full_sequences[best_seq_idx]
             best_supporting_facts = supporting_facts_list[best_seq_idx]

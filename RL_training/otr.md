@@ -10,7 +10,10 @@ OTR은 저품질 롤아웃을 동일한 배치 형태를 유지한 상태로 교
 ## 알고리즘 흐름
 1. **점수 집계**: `new_otr_resampling_logic`이 `score_sequences_simple`을 호출해 시퀀스별 점수를 계산하고, `supporting_facts[i]['original_prompt_id']`를 기준으로 그룹화합니다.
 2. **그룹 필터링**: 그룹 내 최고 점수가 `score_threshold`(기본 1.0) 미만인 경우에만 재샘플링 후보로 남깁니다.
-3. **후보 선택**: 재샘플링 대상 그룹에서는 지원 사실을 가장 많이 회수한 시퀀스를 “best” 후보로, 가장 낮은 점수를 받은 시퀀스를 교체 대상(`worst_sequence_idx`)으로 지정합니다.
+3. **후보 선택**  
+   - 오리지널 그룹 점수를 작은 순으로 정렬하고, 재샘플링된 점수는 큰 순으로 정렬합니다.  
+   - 새 점수가 이미 그룹에 존재하는 값이면 스킵하고, 그렇지 않다면 가장 작은 원본 점수부터 교체합니다.  
+   - 항상 교체 전보다 총합이 커지며 분포가 더 다양해지도록 하며, 모든 후보 점수가 0이면 해당 그룹은 건너뜁니다.
 4. **최적 절단**: `find_optimal_truncation_point`가 `</search_result>` 블록을 따라가며 필요한 지원 사실을 모두 수집한 지점을 찾고, 그 지점까지의 prefix만 남겨 저품질 suffix를 잘라냅니다.
 5. **검색 횟수 관리**: `get_remaining_searches`가 `max_search_nums`를 초과하지 않도록 남은 검색 횟수를 계산해 무한 루프를 방지합니다.
 6. **배치 재샘플링**: `_perform_batch_limited_search_resampling`이 제한된 재생성을 실행하고 각 그룹별로 `replace_all`, `replace_one`, `no_change` 중 하나의 액션을 반환합니다. 새 시퀀스를 추가하지 않고 기존 항목만 교체합니다.
