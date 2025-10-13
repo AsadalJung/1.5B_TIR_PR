@@ -1,14 +1,14 @@
 set -x
 
 export VLLM_ATTENTION_BACKEND=XFORMERS
-export CUDA_VISIBLE_DEVICES=4,5,6,7
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export WANDB_API_KEY=578ed3160a5c29138d67638292f312cefa62a212
 # sft + grpo (no gold sequence, no partial reward, no OTR sampling)
 python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_files=data/processed/hotpot_qa/CoA_data_5k_converted_gold.parquet \
     data.val_files=data/processed/hotpot_qa/dev.parquet \
-    data.train_batch_size=24 \
+    data.train_batch_size=8 \
     data.val_batch_size=24 \
     data.shuffle=False \
     data.max_prompt_length=1024 \
@@ -45,11 +45,11 @@ python3 -m verl.trainer.main_ppo \
     trainer.logger=['console','wandb'] \
     trainer.project_name='verl_grpo_hotpotqa' \
     trainer.experiment_name='SFT+GRPO+PR+OTR' \
-    trainer.n_gpus_per_node=4 \
+    trainer.n_gpus_per_node=8 \
     trainer.nnodes=1 \
     +trainer.use_observation_mask=True \
     +trainer.give_partial_reward=True \
-    +trainer.val_before_train=True \
+    +trainer.val_before_train=False \
     trainer.save_freq=20 \
     trainer.test_freq=10\
     trainer.val_generations_to_log_to_wandb=10\

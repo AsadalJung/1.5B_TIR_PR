@@ -3,7 +3,8 @@
 OTR은 저품질 롤아웃을 동일한 배치 형태를 유지한 상태로 교체해 주는 선택형 재샘플링 모드입니다. 지원 사실과 일치하지 않는 응답만 다시 생성하기 때문에 PPO 학습 안정성을 높이면서도 학습 신호를 강화할 수 있습니다.
 
 ## 활성화 방법
-- `RL_training/scripts/run_grpo_sequence_parallel_stage3.sh`처럼 실행 스크립트에 `+actor_rollout_ref.rollout.use_otr_sampling=True`를 추가하면 OTR 모드가 켜집니다.
+- (현재 코드에서는 비용 문제로 OTR이 강제로 비활성화되어 있습니다.)
+- `RL_training/scripts/run_grpo_sequence_parallel_stage3.sh`처럼 실행 스크립트에 `+actor_rollout_ref.rollout.use_otr_sampling=True`를 추가하면 OTR 모드가 켜집니다. 단, 내부 구현에서 다시 끄고 있으므로 재활성화하려면 `vllm_rollout_coa.py`의 보호 코드를 해제해야 합니다.
 - 검증 단계에서는 자동으로 OTR이 비활성화되어 원본 모델과 비교 가능한 지표를 유지합니다.
 - 실행 중 `non_tensor_batch`에 OTR 디버깅 정보가 기록되며, 콘솔 로그에도 `[OTR]` 프리픽스를 붙여 빠르게 확인할 수 있습니다.
 
@@ -21,6 +22,7 @@ OTR은 저품질 롤아웃을 동일한 배치 형태를 유지한 상태로 교
 - `non_tensor_batch['otr_group_ids']`: `original_prompt_id`와 동일한 그룹 식별자.
 - `non_tensor_batch['otr_group_resampled_flags']`: 해당 프롬프트가 재샘플링되었는지 나타내는 플래그.
 - `[OTR] Assembly alignment failed`, `ERROR ... metadata synchronization` 등 경고가 발생하면 예외를 던져 침묵 오류를 방지합니다.
+- OTR 설정이 켜져 있어도 현재는 `"[OTR] OTR sampling 요청이 있었지만 현재는 비활성화되어 있습니다."` 로그만 남기고 실제 재샘플링은 진행되지 않습니다.
 - `dp_actor._extract_prompt_indices`가 OTR 메타데이터를 읽어 `prompt_indices`를 PPO 손실로 전달하며, `masked_mean_otr_balanced`를 사용해 프롬프트 단위 평균을 유지합니다.
 
 ### 콘솔 로그
