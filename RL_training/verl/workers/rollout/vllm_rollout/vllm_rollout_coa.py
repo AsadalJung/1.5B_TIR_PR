@@ -51,7 +51,7 @@ import time
 import asyncio
 import httpx
 
-BASE_URL = "http://localhost:8000/retrieve"
+BASE_URL = "http://localhost:8001/retrieve"
 
 # Call tool function
 def do_retrevial(text, top_k=3, return_score=True):
@@ -446,9 +446,9 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
                 group_scores.append((seq_idx, score))
             else:
                 group_scores.append((seq_idx, 0.0))
-        
+    
         max_score = max([score for _, score in group_scores])
-        
+    
         if max_score < score_threshold:
             # 재샘플링 필요한 그룹
             # 1) 각 시퀀스의 서포팩츠 매칭 수 계산 (응답 구간만)
@@ -539,6 +539,10 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
                 worst_sequence_idx = None
             
             if remaining_searches > 0:
+                score_map = {seq_idx: score for seq_idx, score in group_scores}
+                original_scores = [score_map.get(seq_idx, 0.0) for seq_idx in sequence_indices]
+                original_sequences = [full_sequences[seq_idx] for seq_idx in sequence_indices]
+                
                 groups_to_resample.append({
                     'prompt_id': prompt_id,
                     'original_indices': sequence_indices,
@@ -550,7 +554,9 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
                     'max_score': max_score,
                     'prompt_length': prompt_length,
                     'all_zero': group_all_zero,
-                    'ground_truth': group_gt
+                    'ground_truth': group_gt,
+                    'original_scores': original_scores,
+                    'original_sequences': original_sequences
                 })
             else:
                 pass  # No remaining searches, keeping original sequences
@@ -916,36 +922,99 @@ class vLLMRollout(BaseRollout):
                     score = 0.0
                 candidate_scores.append(score)
             
-            # 액션 결정
-            if ginfo.get('all_zero', False):
-                # 전체 치환: 후보 current_n개로 대체
+            original_indices = ginfo.get('original_indices', [])
+            original_scores_input = ginfo.get('original_scores', [])
+            original_entries = []
+            for local_idx, seq_idx in enumerate(original_indices):
+                score = float(original_scores_input[local_idx]) if local_idx < len(original_scores_input) else 0.0
+                original_entries.append({
+                    'seq_idx': seq_idx,
+                    'score': score,
+                    'local_idx': local_idx
+                })
+            original_entries_sorted = sorted(original_entries, key=lambda x: (x['score'], x['seq_idx']))
+            original_scores_sorted = [entry['score'] for entry in original_entries_sorted]
+            sum_before = sum(original_scores_sorted)
+            
+            candidate_entries = []
+            for cand_idx, (cand_seq, cand_score) in enumerate(zip(candidate_full_sequences, candidate_scores)):
+                candidate_entries.append({
+                    'score': float(cand_score),
+                    'sequence': cand_seq,
+                    'candidate_idx': cand_idx
+                })
+            candidate_entries.sort(key=lambda x: (x['score'], -x['candidate_idx']), reverse=True)
+            candidate_scores_sorted = [entry['score'] for entry in candidate_entries]
+            
+            score_precision = 6
+            existing_scores = {round(score, score_precision) for score in original_scores_sorted}
+            replacements = []
+            skipped_candidates = []
+            
+            for cand in candidate_entries:
+                norm_score = round(cand['score'], score_precision)
+                if norm_score in existing_scores:
+                    skipped_candidates.append({'score': cand['score'], 'reason': 'duplicate_score'})
+                    continue
+                
+                target_entry = None
+                for entry in original_entries_sorted:
+                    if entry.get('used'):
+                        continue
+                    if cand['score'] > entry['score']:
+                        target_entry = entry
+                        break
+                
+                if target_entry is None:
+                    skipped_candidates.append({'score': cand['score'], 'reason': 'no_improvement'})
+                    continue
+                
+                delta = cand['score'] - target_entry['score']
+                target_entry['used'] = True
+                target_entry['final_score'] = cand['score']
+                replacement = {
+                    'target_index': target_entry['seq_idx'],
+                    'target_score': target_entry['score'],
+                    'candidate_sequence': cand['sequence'],
+                    'candidate_score': cand['score'],
+                    'delta': delta
+                }
+                replacements.append(replacement)
+                existing_scores.add(norm_score)
+            
+            final_scores_sorted = sorted([entry.get('final_score', entry['score']) for entry in original_entries_sorted])
+            sum_after = sum(final_scores_sorted)
+            
+            prompt_id = ginfo.get('prompt_id')
+            picked_pairs_str = [f"{rep['target_score']:.3f}->{rep['candidate_score']:.3f}" for rep in replacements]
+            skipped_str = [f"{item['score']:.3f}({item['reason']})" for item in skipped_candidates]
+            print(f"[OTR][Group {prompt_id}] original={[round(s, 3) for s in original_scores_sorted]} candidates={[round(s, 3) for s in candidate_scores_sorted]}")
+            print(f"      picked={picked_pairs_str if picked_pairs_str else '[]'} skipped={skipped_str if skipped_str else '[]'} sums: before={sum_before:.3f}, after={sum_after:.3f}")
+            
+            plan_summary = {
+                'prompt_id': prompt_id,
+                'original_scores_sorted': [float(s) for s in original_scores_sorted],
+                'candidate_scores_sorted': [float(s) for s in candidate_scores_sorted],
+                'final_scores_sorted': [float(s) for s in final_scores_sorted],
+                'picked_pairs': [{'old': float(rep['target_score']), 'new': float(rep['candidate_score']), 'delta': float(rep['delta'])} for rep in replacements],
+                'skipped_candidates': [{'score': float(item['score']), 'reason': item['reason']} for item in skipped_candidates],
+                'sum_before': float(sum_before),
+                'sum_after': float(sum_after)
+            }
+            
+            if replacements:
                 actions[group_idx] = {
                     'group_info': ginfo,
-                    'action': 'replace_all',
-                    'new_sequences': candidate_full_sequences
+                    'action': 'replace_many',
+                    'replacements': replacements,
+                    'summary': plan_summary
                 }
             else:
-                # 최선 후보 비교 후 1개 치환 여부 결정
-                if len(candidate_scores) == 0:
-                    actions[group_idx] = {
-                        'group_info': ginfo,
-                        'action': 'no_change'
-                    }
-                else:
-                    best_cand_idx = max(range(len(candidate_scores)), key=lambda i: candidate_scores[i])
-                    best_cand_score = candidate_scores[best_cand_idx]
-                    if best_cand_score > ginfo['max_score']:
-                        actions[group_idx] = {
-                            'group_info': ginfo,
-                            'action': 'replace_one',
-                            'new_sequence': candidate_full_sequences[best_cand_idx],
-                            'new_best_score': best_cand_score
-                        }
-                    else:
-                        actions[group_idx] = {
-                            'group_info': ginfo,
-                            'action': 'no_change'
-                        }
+                actions[group_idx] = {
+                    'group_info': ginfo,
+                    'action': 'no_change',
+                    'summary': plan_summary
+                }
         
         return actions
 
@@ -1388,6 +1457,7 @@ class vLLMRollout(BaseRollout):
             )
             
             # 재샘플링 수행 (배치 처리)
+            otr_replacement_plan_map = {}
             if groups_to_resample:
                 # Performing batch resampling
                 
@@ -1401,27 +1471,44 @@ class vLLMRollout(BaseRollout):
                     # 최종 시퀀스에 치환 적용 (추가 금지)
                     replaced_flags_per_sequence = [False] * len(final_sequences)
                     resampled_group_flags = {}  # prompt_id -> bool
+                    otr_replacement_plan_map = {}
                     
                     for group_idx, act in actions.items():
                         group_info = act['group_info']
                         original_indices = group_info['original_indices']
                         prompt_id = group_info['prompt_id']
-                        # 재샘플링 대상이었던 모든 그룹은 resampled=True
-                        resampled_group_flags[prompt_id] = True
                         
-                        if act['action'] == 'replace_all':
+                        plan_summary = act.get('summary')
+                        if plan_summary:
+                            otr_replacement_plan_map[str(prompt_id)] = copy.deepcopy(plan_summary)
+                        
+                        action_type = act.get('action')
+                        if action_type == 'replace_all':
+                            resampled_group_flags[prompt_id] = True
                             new_full_sequences = act['new_sequences']
                             for j, seq_idx in enumerate(original_indices):
                                 if j < len(new_full_sequences) and seq_idx < len(final_sequences):
                                     final_sequences[seq_idx] = new_full_sequences[j]
                                     replaced_flags_per_sequence[seq_idx] = True
-                        elif act['action'] == 'replace_one':
-                            # 최저점 시퀀스를 교체하여 안정적으로 향상
+                        elif action_type == 'replace_one':
+                            resampled_group_flags[prompt_id] = True
                             target_idx = group_info.get('worst_sequence_idx', group_info['best_sequence_idx'])
                             if target_idx < len(final_sequences):
                                 final_sequences[target_idx] = act['new_sequence']
                                 replaced_flags_per_sequence[target_idx] = True
-                        # 'no_change'인 경우 replaced_flags는 False로 유지됨
+                        elif action_type == 'replace_many':
+                            replacements = act.get('replacements', [])
+                            if replacements:
+                                resampled_group_flags[prompt_id] = True
+                                for repl in replacements:
+                                    target_idx = repl['target_index']
+                                    if target_idx < len(final_sequences):
+                                        final_sequences[target_idx] = repl['candidate_sequence']
+                                        replaced_flags_per_sequence[target_idx] = True
+                            else:
+                                resampled_group_flags.setdefault(prompt_id, False)
+                        else:
+                            resampled_group_flags.setdefault(prompt_id, False)
                     
                     # 재구성 이후 metadata를 위해 저장
                     otr_replaced_flags = replaced_flags_per_sequence
@@ -1431,9 +1518,11 @@ class vLLMRollout(BaseRollout):
                     # Batch resampling failed, falling back to original sequences
                     otr_replaced_flags = [False] * len(final_sequences)
                     otr_group_resampled_map = {}
+                    otr_replacement_plan_map = {}
             else:
                 otr_replaced_flags = [False] * len(final_sequences)
                 otr_group_resampled_map = {}
+                otr_replacement_plan_map = {}
             
             # 최종 결과를 response_str_list로 변환
             response_str_list = []
@@ -1545,21 +1634,27 @@ class vLLMRollout(BaseRollout):
             response_attention_mask = get_eos_mask(response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype)
             attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
             
-            # all the tp ranks should contain the same data here. data in all ranks are valid
-            batch = TensorDict(
-                {
-                    'prompts': idx,
-                    'responses': response,
-                    'input_ids': seq,  # here input_ids become the whole sentences
-                    # 'old_log_probs': log_probs, # we will recompute old log prob with actor
-                    'attention_mask': attention_mask,
-                    'position_ids': position_ids
-                },
+        # all the tp ranks should contain the same data here. data in all ranks are valid
+        batch = TensorDict(
+            {
+                'prompts': idx,
+                'responses': response,
+                'input_ids': seq,  # here input_ids become the whole sentences
+                # 'old_log_probs': log_probs, # we will recompute old log prob with actor
+                'attention_mask': attention_mask,
+                'position_ids': position_ids
+            },
                 batch_size=batch_size)
-            
-            # 🔖 OTR 디버깅용 non-tensor 플래그 구성 (시퀀스 길이와 정렬)
+
+        if 'otr_group_resampled_map' not in locals():
+            otr_group_resampled_map = {}
+        if 'otr_replaced_flags' not in locals():
+            otr_replaced_flags = [False] * len(response)
+
+        # 🔖 OTR 디버깅용 non-tensor 플래그 구성 (시퀀스 길이와 정렬)
             otr_group_ids = []
             otr_group_resampled_flags = []
+            otr_replacement_summary_seq = []
             for i, facts_meta in enumerate(supporting_facts_list):
                 if isinstance(facts_meta, dict) and 'original_prompt_id' in facts_meta:
                     gid = facts_meta['original_prompt_id']
@@ -1569,6 +1664,8 @@ class vLLMRollout(BaseRollout):
                 # group index는 groups_to_resample의 순번이 아니라 prompt_id 기반이므로 매핑
                 # resampled 여부는 prompt_id가 key인 맵에서 조회
                 otr_group_resampled_flags.append(bool(otr_group_resampled_map.get(gid, False)))
+                summary_for_gid = otr_replacement_plan_map.get(str(gid), {}) if 'otr_replacement_plan_map' in locals() else {}
+                otr_replacement_summary_seq.append(copy.deepcopy(summary_for_gid))
         
         # Fallback: Non-OTR 경로에서 배치 미구성 시 공통 배치 빌드
         if 'batch' not in locals():
@@ -1633,6 +1730,11 @@ class vLLMRollout(BaseRollout):
                 },
                 batch_size=batch_size)
         
+        if 'otr_replacement_plan_map' not in locals():
+            otr_replacement_plan_map = {}
+        if 'otr_replacement_summary_seq' not in locals():
+            otr_replacement_summary_seq = [{}]*batch_size
+
         # free vllm cache engine
         if self.config.free_cache_engine:
             self.inference_engine.free_cache_engine()
@@ -1644,7 +1746,8 @@ class vLLMRollout(BaseRollout):
             result_proto.non_tensor_batch = {
                 'otr_replaced_flags': _np.array(otr_replaced_flags if 'otr_replaced_flags' in locals() else [False]*batch_size, dtype=object),
                 'otr_group_ids': _np.array(otr_group_ids if 'otr_group_ids' in locals() else [0]*batch_size, dtype=object),
-                'otr_group_resampled_flags': _np.array(otr_group_resampled_flags if 'otr_group_resampled_flags' in locals() else [False]*batch_size, dtype=object)
+                'otr_group_resampled_flags': _np.array(otr_group_resampled_flags if 'otr_group_resampled_flags' in locals() else [False]*batch_size, dtype=object),
+                'otr_replacement_summary': _np.array(otr_replacement_summary_seq if 'otr_replacement_summary_seq' in locals() else [{}]*batch_size, dtype=object)
             }
         except Exception:
             result_proto.non_tensor_batch = {}

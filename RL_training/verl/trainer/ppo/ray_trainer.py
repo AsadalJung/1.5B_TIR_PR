@@ -1418,6 +1418,18 @@ class RayPPOTrainer(object):
                             otr_group_ids = batch.non_tensor_batch.get('otr_group_ids', None)
                             otr_resampled_flags = batch.non_tensor_batch.get('otr_group_resampled_flags', None)
                             otr_replaced_flags = batch.non_tensor_batch.get('otr_replaced_flags', None)
+                            otr_plan_summary = batch.non_tensor_batch.get('otr_replacement_summary', {})
+                            otr_plan_summary_dict = {}
+                            if isinstance(otr_plan_summary, np.ndarray):
+                                for entry in otr_plan_summary.tolist():
+                                    if isinstance(entry, dict) and entry:
+                                        pid = entry.get('prompt_id')
+                                        if pid is not None:
+                                            otr_plan_summary_dict[str(pid)] = entry
+                            elif isinstance(otr_plan_summary, dict):
+                                otr_plan_summary_dict = otr_plan_summary
+                            else:
+                                otr_plan_summary_dict = {}
                             
                             print(f"Groups ({len(uid_groups)} total), rollout.n={rollout_n}")
                             
@@ -1498,6 +1510,20 @@ class RayPPOTrainer(object):
                                 print(f"     SF: {sf_info}")
                                 print(f"     GT: {gt_info}")
                                 print(f"     Scores: {[f'{s:.2f}' for s in group_scores]}")
+                                
+                                if isinstance(otr_plan_summary_dict, dict):
+                                    summary = otr_plan_summary_dict.get(str(uid))
+                                    if summary:
+                                        picked_pairs = summary.get('picked_pairs', [])
+                                        if picked_pairs:
+                                            picked_str = [f"{pair['old']:.2f}->{pair['new']:.2f}" for pair in picked_pairs]
+                                        else:
+                                            picked_str = []
+                                        print(f"     OTR picked: {picked_str} (sum {summary.get('sum_before', 0.0):.3f}->{summary.get('sum_after', 0.0):.3f})")
+                                        skipped = summary.get('skipped_candidates', [])
+                                        if skipped:
+                                            skipped_str = [f"{item['score']:.2f}/{item['reason']}" for item in skipped]
+                                            print(f"     OTR skipped: {skipped_str}")
                                 
                     elif total_sequences > 0:
                         # 일반 모드: rollout_n 기반 그룹 분석

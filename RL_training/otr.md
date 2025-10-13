@@ -39,6 +39,7 @@ OTR은 저품질 롤아웃을 동일한 배치 형태를 유지한 상태로 교
 - `status` 항목은 `otr_group_resampled_flags`와 `otr_replaced_flags`를 기반으로 `resampled`, `replaced`, `original` 중 하나 이상을 표기합니다.
 - Supporting facts와 ground truth도 `non_tensor_batch`에 남아 있으면 함께 출력되어 재샘플링 품질을 빠르게 확인할 수 있습니다.
 - 롤아웃 단계에서 정렬 오류가 발생하면 `[OTR] Assembly alignment failed: ...` 메시지가 출력되며 즉시 예외를 발생시킵니다.
+- 재샘플링 직후에는 `[OTR][Group ...] original=[...] candidates=[...]` 로그가 출력되어 선택/스킵된 점수와 총합 변화를 한눈에 확인할 수 있습니다.
 
 ## 예시 (score_threshold=1.0, rollout_n=3)
 
