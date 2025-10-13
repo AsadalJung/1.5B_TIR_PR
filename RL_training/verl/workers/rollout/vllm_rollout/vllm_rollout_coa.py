@@ -491,40 +491,65 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
                 # 모든 후보가 0점인 그룹은 재샘플링을 생략하여 불필요한 비용을 줄인다.
                 continue
 
-            # 2) 점수 > 0 이면서 매칭 수 최대인 후보 우선, 동점 시 점수 높은 순
-            positive_candidates = [(seq_idx, score, match_counts.get(seq_idx, 0)) for seq_idx, score in group_scores if score > 0.0]
-            if positive_candidates:
-                best_seq_idx = max(positive_candidates, key=lambda x: (x[2], x[1]))[0]
-            else:
-                # 폴백: 매칭 수 최대 → 동률 시 점수 큰 순
-                by_match = max(group_scores, key=lambda x: (match_counts.get(x[0], 0), x[1]))
-                best_seq_idx = by_match[0]
+            # 2) 점수 > 0인 시퀀스를 모두 활용해 절단 프롬프트 구성
+            positive_entries = []
+            for seq_idx, score in group_scores:
+                if score <= 0.0:
+                    continue
+                
+                seq = full_sequences[seq_idx]
+                sf_meta = supporting_facts_list[seq_idx]
+                if isinstance(sf_meta, dict) and 'supporting_facts' in sf_meta:
+                    seq_supporting_facts = sf_meta['supporting_facts']
+                else:
+                    seq_supporting_facts = sf_meta
+                
+                prompt_length = prompt_lengths[seq_idx] if seq_idx < len(prompt_lengths) else 0
+                cut_point = find_optimal_truncation_point(seq, seq_supporting_facts, prompt_length, debug=False)
+                truncated_sequence = seq[:cut_point]
+                remaining_searches = get_remaining_searches(truncated_sequence, max_search_nums, prompt_length)
+                
+                positive_entries.append({
+                    'seq_idx': seq_idx,
+                    'score': score,
+                    'truncated_sequence': truncated_sequence,
+                    'prompt_length': prompt_length,
+                    'remaining_searches': remaining_searches,
+                    'supporting_facts': sf_meta
+                })
             
+            if not positive_entries:
+                continue
+            
+            # 점수 내림차순 정렬 후 필요 시 잘라내기/복제
+            positive_entries.sort(key=lambda x: (x['score'], -x['seq_idx']), reverse=True)
+            
+            if len(positive_entries) > rollout_n:
+                positive_entries = positive_entries[:rollout_n]
+            
+            if positive_entries:
+                top_entry = positive_entries[0]
+            while len(positive_entries) < rollout_n and positive_entries:
+                positive_entries.append({
+                    'seq_idx': top_entry['seq_idx'],
+                    'score': top_entry['score'],
+                    'truncated_sequence': top_entry['truncated_sequence'],
+                    'prompt_length': top_entry['prompt_length'],
+                    'remaining_searches': top_entry['remaining_searches'],
+                    'supporting_facts': top_entry['supporting_facts']
+                })
+            
+            # 그룹 대표 정보 (최고 점수 시퀀스 기준) 추출
+            best_entry = positive_entries[0]
+            best_seq_idx = best_entry['seq_idx']
             best_sequence = full_sequences[best_seq_idx]
-            best_supporting_facts = supporting_facts_list[best_seq_idx]
-            
-            # Group resampling needed - processing
-            
-            # supporting_facts 추출
-            if isinstance(best_supporting_facts, dict) and 'supporting_facts' in best_supporting_facts:
-                supporting_facts = best_supporting_facts['supporting_facts']
+            best_supporting_facts_meta = supporting_facts_list[best_seq_idx]
+            if isinstance(best_supporting_facts_meta, dict) and 'supporting_facts' in best_supporting_facts_meta:
+                best_supporting_facts = best_supporting_facts_meta['supporting_facts']
             else:
-                supporting_facts = best_supporting_facts
-            
-            # 프롬프트 길이 가져오기
-            prompt_length = prompt_lengths[best_seq_idx] if best_seq_idx < len(prompt_lengths) else 0
-            
-            # 절단점 찾기
-            cut_point = find_optimal_truncation_point(best_sequence, supporting_facts, prompt_length, debug=False)
-            truncated_sequence = best_sequence[:cut_point]
-            
-            # all_zero_group 별도 절단 없이 find_optimal_truncation_point 결과만 사용
-            
-            # 남은 검색 횟수 확인 (프롬프트 길이 고려)
-            remaining_searches = get_remaining_searches(truncated_sequence, max_search_nums, prompt_length)
-            
-            # 그룹 전체 점수 수집하여 all_zero 여부 판단 (위 결과 재사용)
-            group_all_zero = all_zero_group
+                best_supporting_facts = best_supporting_facts_meta
+            prompt_length = best_entry['prompt_length']
+            remaining_searches = best_entry['remaining_searches']
             
             # 해당 그룹의 대표 ground_truth 선택 (첫 시퀀스 기준)
             group_gt = ground_truths[sequence_indices[0]] if sequence_indices and sequence_indices[0] < len(ground_truths) else ""
@@ -532,34 +557,37 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
             # 그룹 내 최저점 시퀀스 인덱스 계산 (안정적 교체용)
             worst_sequence_idx = None
             try:
-                # group_scores: (seq_idx, score)
                 worst_pair = min(group_scores, key=lambda x: x[1]) if group_scores else None
                 worst_sequence_idx = worst_pair[0] if worst_pair is not None else None
             except Exception:
                 worst_sequence_idx = None
             
-            if remaining_searches > 0:
-                score_map = {seq_idx: score for seq_idx, score in group_scores}
-                original_scores = [score_map.get(seq_idx, 0.0) for seq_idx in sequence_indices]
-                original_sequences = [full_sequences[seq_idx] for seq_idx in sequence_indices]
-                
-                groups_to_resample.append({
-                    'prompt_id': prompt_id,
-                    'original_indices': sequence_indices,
-                    'best_sequence_idx': best_seq_idx,
-                    'worst_sequence_idx': worst_sequence_idx,
-                    'truncated_prompt': truncated_sequence,
-                    'supporting_facts': best_supporting_facts,
-                    'remaining_searches': remaining_searches,
-                    'max_score': max_score,
-                    'prompt_length': prompt_length,
-                    'all_zero': group_all_zero,
-                    'ground_truth': group_gt,
-                    'original_scores': original_scores,
-                    'original_sequences': original_sequences
-                })
-            else:
-                pass  # No remaining searches, keeping original sequences
+            score_map = {seq_idx: score for seq_idx, score in group_scores}
+            original_scores = [score_map.get(seq_idx, 0.0) for seq_idx in sequence_indices]
+            original_sequences = [full_sequences[seq_idx] for seq_idx in sequence_indices]
+            
+            truncated_prompts = [entry['truncated_sequence'] for entry in positive_entries]
+            remaining_search_list = [entry['remaining_searches'] for entry in positive_entries]
+            truncated_sources = [entry['seq_idx'] for entry in positive_entries]
+            
+            groups_to_resample.append({
+                'prompt_id': prompt_id,
+                'original_indices': sequence_indices,
+                'best_sequence_idx': best_seq_idx,
+                'worst_sequence_idx': worst_sequence_idx,
+                'truncated_prompt': truncated_prompts[0],
+                'truncated_prompts': truncated_prompts,
+                'truncated_prompt_sources': truncated_sources,
+                'supporting_facts': best_supporting_facts_meta,
+                'remaining_searches': remaining_searches,
+                'remaining_searches_list': remaining_search_list,
+                'max_score': max_score,
+                'prompt_length': prompt_length,
+                'all_zero': False,
+                'ground_truth': group_gt,
+                'original_scores': original_scores,
+                'original_sequences': original_sequences
+            })
     
     return groups_to_resample, final_sequences, final_supporting_facts
 
@@ -767,15 +795,34 @@ class vLLMRollout(BaseRollout):
         sequence_to_group_map = []  # 각 시퀀스가 어느 그룹에 속하는지 매핑
         
         for group_idx, group_info in enumerate(groups_to_resample):
-            truncated_prompt = group_info['truncated_prompt']
-            remaining_searches = group_info['remaining_searches']
+            truncated_prompts = group_info.get('truncated_prompts')
+            remaining_list = group_info.get('remaining_searches_list')
             
-            truncated_input_ids = self.tokenizer.encode(truncated_prompt, add_special_tokens=False)
+            if truncated_prompts and len(truncated_prompts) > 0:
+                prompts_for_group = list(truncated_prompts)
+                if remaining_list and len(remaining_list) == len(prompts_for_group):
+                    remaining_for_group = list(remaining_list)
+                else:
+                    fallback_remaining = group_info.get('remaining_searches', 0)
+                    remaining_for_group = [fallback_remaining] * len(prompts_for_group)
+            else:
+                prompts_for_group = [group_info['truncated_prompt']] * current_n
+                remaining_for_group = [group_info['remaining_searches']] * current_n
             
-            # current_n개씩 복제
-            for seq_idx in range(current_n):
+            if len(prompts_for_group) < current_n:
+                extend_prompt = prompts_for_group[-1]
+                extend_remaining = remaining_for_group[-1] if remaining_for_group else group_info.get('remaining_searches', 0)
+                while len(prompts_for_group) < current_n:
+                    prompts_for_group.append(extend_prompt)
+                    remaining_for_group.append(extend_remaining)
+            elif len(prompts_for_group) > current_n:
+                prompts_for_group = prompts_for_group[:current_n]
+                remaining_for_group = remaining_for_group[:current_n]
+            
+            for prompt_str, rem in zip(prompts_for_group, remaining_for_group):
+                truncated_input_ids = self.tokenizer.encode(prompt_str, add_special_tokens=False)
                 all_truncated_input_ids.append(truncated_input_ids)
-                all_remaining_searches.append(remaining_searches)
+                all_remaining_searches.append(rem)
                 all_group_metadata.append(group_info)
                 sequence_to_group_map.append(group_idx)
         
@@ -1605,35 +1652,32 @@ class vLLMRollout(BaseRollout):
                 # log_probs = pad_sequence_to_length(log_probs, self.config.response_length, self.pad_token_id)
             
             
-            # 배치 크기 조정 (OTR/비-OTR 공통 - 그룹 사이즈 동일)
-            actual_batch_size = len(response)
-            original_batch_size = idx.size(0)
-            
-            if actual_batch_size != original_batch_size:
-                # 균등 분배 (OTR와 일반 모드 동일)
-                sequences_per_prompt = actual_batch_size // original_batch_size
-                idx = idx.repeat_interleave(sequences_per_prompt, dim=0)
-                attention_mask = attention_mask.repeat_interleave(sequences_per_prompt, dim=0)
-                position_ids = position_ids.repeat_interleave(sequences_per_prompt, dim=0)
-                batch_size = actual_batch_size
-            else:
-                batch_size = original_batch_size
-            
-            seq = torch.cat([idx, response], dim=-1)
-            
-            response_length = response.size(1)
-            delta_position_id = torch.arange(1, response_length + 1, device=position_ids.device)
-            delta_position_id = delta_position_id.unsqueeze(0).repeat(batch_size, 1)
-            
-            # TODO(sgm): fix position_ids on right_pad
-            # prompt: left pad + response: right pad
-            # attention_mask: [0,0,0,0,1,1,1,1, | 1,1,1,0,0,0,0,0]
-            # position_ids:   [0,0,0,0,0,1,2,3, | 4,5,6,7,8,9,10,11]
-            response_position_ids = position_ids[:, -1:] + delta_position_id
-            position_ids = torch.cat([position_ids, response_position_ids], dim=-1)
-            response_attention_mask = get_eos_mask(response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype)
-            attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
-            
+        # 배치 크기 조정 및 입력/마스크 병합 (OTR/비-OTR 공통 처리)
+        original_batch_size = idx.size(0)
+        actual_batch_size = response.size(0)
+        if actual_batch_size != original_batch_size:
+            sequences_per_prompt = max(1, actual_batch_size // original_batch_size)
+            idx = idx.repeat_interleave(sequences_per_prompt, dim=0)
+            attention_mask = attention_mask.repeat_interleave(sequences_per_prompt, dim=0)
+            position_ids = position_ids.repeat_interleave(sequences_per_prompt, dim=0)
+            batch_size = actual_batch_size
+        else:
+            batch_size = original_batch_size
+
+        seq = torch.cat([idx, response], dim=-1)
+
+        response_length = response.size(1)
+        delta_position_id = torch.arange(1, response_length + 1, device=position_ids.device).unsqueeze(0).repeat(batch_size, 1)
+
+        # TODO(sgm): fix position_ids on right_pad
+        # prompt: left pad + response: right pad
+        # attention_mask: [0,0,0,0,1,1,1,1, | 1,1,1,0,0,0,0,0]
+        # position_ids:   [0,0,0,0,0,1,2,3, | 4,5,6,7,8,9,10,11]
+        response_position_ids = position_ids[:, -1:] + delta_position_id
+        position_ids = torch.cat([position_ids, response_position_ids], dim=-1)
+        response_attention_mask = get_eos_mask(response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype)
+        attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
+
         # all the tp ranks should contain the same data here. data in all ranks are valid
         batch = TensorDict(
             {
