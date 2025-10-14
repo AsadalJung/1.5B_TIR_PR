@@ -8,7 +8,7 @@ python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_files=data/processed/hotpot_qa/CoA_data_5k_converted_gold.parquet \
     data.val_files=data/processed/hotpot_qa/dev.parquet \
-    data.train_batch_size=24 \
+    data.train_batch_size=4 \
     data.val_batch_size=24 \
     data.shuffle=False \
     data.max_prompt_length=1024 \
@@ -49,7 +49,7 @@ python3 -m verl.trainer.main_ppo \
     trainer.nnodes=1 \
     +trainer.use_observation_mask=True \
     +trainer.give_partial_reward=False \
-    +trainer.val_before_train=True \
+    +trainer.val_before_train=False \
     trainer.save_freq=20 \
     trainer.test_freq=10\
     trainer.val_generations_to_log_to_wandb=10\

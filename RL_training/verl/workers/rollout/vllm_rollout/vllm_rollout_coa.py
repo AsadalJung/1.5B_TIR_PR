@@ -1652,43 +1652,43 @@ class vLLMRollout(BaseRollout):
                 # log_probs = pad_sequence_to_length(log_probs, self.config.response_length, self.pad_token_id)
             
             
-        # 배치 크기 조정 및 입력/마스크 병합 (OTR/비-OTR 공통 처리)
-        original_batch_size = idx.size(0)
-        actual_batch_size = response.size(0)
-        if actual_batch_size != original_batch_size:
-            sequences_per_prompt = max(1, actual_batch_size // original_batch_size)
-            idx = idx.repeat_interleave(sequences_per_prompt, dim=0)
-            attention_mask = attention_mask.repeat_interleave(sequences_per_prompt, dim=0)
-            position_ids = position_ids.repeat_interleave(sequences_per_prompt, dim=0)
-            batch_size = actual_batch_size
-        else:
-            batch_size = original_batch_size
+            # 배치 크기 조정 및 입력/마스크 병합 (OTR 경로에서 실행됨)
+            actual_batch_size = len(response)
+            original_batch_size = idx.size(0)
+            if actual_batch_size != original_batch_size:
+                sequences_per_prompt = actual_batch_size // original_batch_size
+                idx = idx.repeat_interleave(sequences_per_prompt, dim=0)
+                attention_mask = attention_mask.repeat_interleave(sequences_per_prompt, dim=0)
+                position_ids = position_ids.repeat_interleave(sequences_per_prompt, dim=0)
+                batch_size = actual_batch_size
+            else:
+                batch_size = original_batch_size
 
-        seq = torch.cat([idx, response], dim=-1)
+            seq = torch.cat([idx, response], dim=-1)
 
-        response_length = response.size(1)
-        delta_position_id = torch.arange(1, response_length + 1, device=position_ids.device).unsqueeze(0).repeat(batch_size, 1)
+            response_length = response.size(1)
+            delta_position_id = torch.arange(1, response_length + 1, device=position_ids.device).unsqueeze(0).repeat(batch_size, 1)
 
-        # TODO(sgm): fix position_ids on right_pad
-        # prompt: left pad + response: right pad
-        # attention_mask: [0,0,0,0,1,1,1,1, | 1,1,1,0,0,0,0,0]
-        # position_ids:   [0,0,0,0,0,1,2,3, | 4,5,6,7,8,9,10,11]
-        response_position_ids = position_ids[:, -1:] + delta_position_id
-        position_ids = torch.cat([position_ids, response_position_ids], dim=-1)
-        response_attention_mask = get_eos_mask(response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype)
-        attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
+            # TODO(sgm): fix position_ids on right_pad
+            # prompt: left pad + response: right pad
+            # attention_mask: [0,0,0,0,1,1,1,1, | 1,1,1,0,0,0,0,0]
+            # position_ids:   [0,0,0,0,0,1,2,3, | 4,5,6,7,8,9,10,11]
+            response_position_ids = position_ids[:, -1:] + delta_position_id
+            position_ids = torch.cat([position_ids, response_position_ids], dim=-1)
+            response_attention_mask = get_eos_mask(response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype)
+            attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
 
-        # all the tp ranks should contain the same data here. data in all ranks are valid
-        batch = TensorDict(
-            {
-                'prompts': idx,
-                'responses': response,
-                'input_ids': seq,  # here input_ids become the whole sentences
-                # 'old_log_probs': log_probs, # we will recompute old log prob with actor
-                'attention_mask': attention_mask,
-                'position_ids': position_ids
-            },
-                batch_size=batch_size)
+            # all the tp ranks should contain the same data here. data in all ranks are valid
+            batch = TensorDict(
+                {
+                    'prompts': idx,
+                    'responses': response,
+                    'input_ids': seq,  # here input_ids become the whole sentences
+                    # 'old_log_probs': log_probs, # we will recompute old log prob with actor
+                    'attention_mask': attention_mask,
+                    'position_ids': position_ids
+                },
+                    batch_size=batch_size)
 
         if 'otr_group_resampled_map' not in locals():
             otr_group_resampled_map = {}
@@ -1746,10 +1746,10 @@ class vLLMRollout(BaseRollout):
                 response = pad_sequence_to_length(response, self.config.response_length, self.pad_token_id)
             
             # 배치 크기 조정 (fallback에서도 동일 로직 적용)
+            actual_batch_size = len(response)
             original_batch_size = idx.size(0)
-            actual_batch_size = response.size(0)
             if actual_batch_size != original_batch_size:
-                sequences_per_prompt = max(1, actual_batch_size // original_batch_size)
+                sequences_per_prompt = actual_batch_size // original_batch_size
                 idx = idx.repeat_interleave(sequences_per_prompt, dim=0)
                 attention_mask = attention_mask.repeat_interleave(sequences_per_prompt, dim=0)
                 position_ids = position_ids.repeat_interleave(sequences_per_prompt, dim=0)
