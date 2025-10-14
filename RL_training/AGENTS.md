@@ -18,3 +18,4 @@ Recent history uses short, imperative commit subjects (for example, "Update READ
 
 ## Security & Configuration Tips
 Never commit live `WANDB_API_KEY` values or external URLs. Prefer exporting secrets locally before invoking launch scripts. When sharing configs, redact customer endpoints and confirm that `BASE_URL` defaults point at non-sensitive hosts. Rotate any temporary access tokens after running remote rollouts.
+* 답변은 항상 한국어로
