@@ -486,74 +486,36 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
                 if sc != 0.0:
                     all_zero_group = False
                     break
-            
-            if all_zero_group:
-                # 모든 후보가 0점인 그룹은 재샘플링을 생략하여 불필요한 비용을 줄인다.
-                continue
 
-            # 2) 점수 > 0인 시퀀스를 모두 활용해 절단 프롬프트 구성
-            positive_entries = []
-            for seq_idx, score in group_scores:
-                if score <= 0.0:
-                    continue
-                
-                seq = full_sequences[seq_idx]
-                sf_meta = supporting_facts_list[seq_idx]
-                if isinstance(sf_meta, dict) and 'supporting_facts' in sf_meta:
-                    seq_supporting_facts = sf_meta['supporting_facts']
-                else:
-                    seq_supporting_facts = sf_meta
-                
-                prompt_length = prompt_lengths[seq_idx] if seq_idx < len(prompt_lengths) else 0
-                cut_point = find_optimal_truncation_point(seq, seq_supporting_facts, prompt_length, debug=False)
-                truncated_sequence = seq[:cut_point]
-                remaining_searches = get_remaining_searches(truncated_sequence, max_search_nums, prompt_length)
-                
-                positive_entries.append({
-                    'seq_idx': seq_idx,
-                    'score': score,
-                    'truncated_sequence': truncated_sequence,
-                    'prompt_length': prompt_length,
-                    'remaining_searches': remaining_searches,
-                    'supporting_facts': sf_meta
-                })
-            
-            if not positive_entries:
-                continue
-            
-            # 점수 내림차순 정렬 후 필요 시 잘라내기/복제
-            positive_entries.sort(key=lambda x: (x['score'], -x['seq_idx']), reverse=True)
-            
-            if len(positive_entries) > rollout_n:
-                positive_entries = positive_entries[:rollout_n]
-            
-            if positive_entries:
-                top_entry = positive_entries[0]
-            while len(positive_entries) < rollout_n and positive_entries:
-                positive_entries.append({
-                    'seq_idx': top_entry['seq_idx'],
-                    'score': top_entry['score'],
-                    'truncated_sequence': top_entry['truncated_sequence'],
-                    'prompt_length': top_entry['prompt_length'],
-                    'remaining_searches': top_entry['remaining_searches'],
-                    'supporting_facts': top_entry['supporting_facts']
-                })
-            
-            # 그룹 대표 정보 (최고 점수 시퀀스 기준) 추출
-            best_entry = positive_entries[0]
-            best_seq_idx = best_entry['seq_idx']
-            best_sequence = full_sequences[best_seq_idx]
-            best_supporting_facts_meta = supporting_facts_list[best_seq_idx]
+            # 2) 그룹에서 최고 점수를 받은 시퀀스를 대표로 선택
+            best_pair = max(group_scores, key=lambda x: (x[1], -x[0])) if group_scores else (sequence_indices[0], 0.0)
+            best_seq_idx, _ = best_pair
+
+            seq = full_sequences[best_seq_idx]
+            sf_meta = supporting_facts_list[best_seq_idx]
+            if isinstance(sf_meta, dict) and 'supporting_facts' in sf_meta:
+                seq_supporting_facts = sf_meta['supporting_facts']
+            else:
+                seq_supporting_facts = sf_meta
+
+            prompt_length = prompt_lengths[best_seq_idx] if best_seq_idx < len(prompt_lengths) else 0
+            cut_point = find_optimal_truncation_point(seq, seq_supporting_facts, prompt_length, debug=False)
+            truncated_sequence = seq[:cut_point]
+            remaining_searches = get_remaining_searches(truncated_sequence, max_search_nums, prompt_length)
+
+            truncated_prompts = [truncated_sequence for _ in range(rollout_n)] if rollout_n > 0 else []
+            remaining_search_list = [remaining_searches for _ in range(rollout_n)] if rollout_n > 0 else []
+            truncated_sources = [best_seq_idx for _ in range(rollout_n)] if rollout_n > 0 else []
+
+            best_supporting_facts_meta = sf_meta
             if isinstance(best_supporting_facts_meta, dict) and 'supporting_facts' in best_supporting_facts_meta:
                 best_supporting_facts = best_supporting_facts_meta['supporting_facts']
             else:
                 best_supporting_facts = best_supporting_facts_meta
-            prompt_length = best_entry['prompt_length']
-            remaining_searches = best_entry['remaining_searches']
-            
+
             # 해당 그룹의 대표 ground_truth 선택 (첫 시퀀스 기준)
             group_gt = ground_truths[sequence_indices[0]] if sequence_indices and sequence_indices[0] < len(ground_truths) else ""
-            
+
             # 그룹 내 최저점 시퀀스 인덱스 계산 (안정적 교체용)
             worst_sequence_idx = None
             try:
@@ -566,16 +528,12 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
             original_scores = [score_map.get(seq_idx, 0.0) for seq_idx in sequence_indices]
             original_sequences = [full_sequences[seq_idx] for seq_idx in sequence_indices]
             
-            truncated_prompts = [entry['truncated_sequence'] for entry in positive_entries]
-            remaining_search_list = [entry['remaining_searches'] for entry in positive_entries]
-            truncated_sources = [entry['seq_idx'] for entry in positive_entries]
-            
             groups_to_resample.append({
                 'prompt_id': prompt_id,
                 'original_indices': sequence_indices,
                 'best_sequence_idx': best_seq_idx,
                 'worst_sequence_idx': worst_sequence_idx,
-                'truncated_prompt': truncated_prompts[0],
+                'truncated_prompt': truncated_prompts[0] if truncated_prompts else truncated_sequence,
                 'truncated_prompts': truncated_prompts,
                 'truncated_prompt_sources': truncated_sources,
                 'supporting_facts': best_supporting_facts_meta,
@@ -583,7 +541,7 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
                 'remaining_searches_list': remaining_search_list,
                 'max_score': max_score,
                 'prompt_length': prompt_length,
-                'all_zero': False,
+                'all_zero': all_zero_group,
                 'ground_truth': group_gt,
                 'original_scores': original_scores,
                 'original_sequences': original_sequences
