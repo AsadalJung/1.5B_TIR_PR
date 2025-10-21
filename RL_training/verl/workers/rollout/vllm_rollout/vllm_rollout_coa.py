@@ -451,100 +451,55 @@ def new_otr_resampling_logic(full_sequences, supporting_facts_list, ground_truth
     
         if max_score < score_threshold:
             # 재샘플링 필요한 그룹
-            # 1) 각 시퀀스의 서포팩츠 매칭 수 계산 (응답 구간만)
-            required_titles = []
-            # 대표 supporting_facts는 그룹 내에서 첫 항목을 우선 사용하되, 나중에 best_supporting_facts로 교체됨
-            if sequence_indices:
-                sf_meta = supporting_facts_list[sequence_indices[0]]
-                if isinstance(sf_meta, dict) and 'supporting_facts' in sf_meta:
-                    req = sf_meta['supporting_facts'].get('title', [])
-                else:
-                    req = sf_meta.get('title', []) if isinstance(sf_meta, dict) else []
-                if isinstance(req, str):
-                    required_titles = [req]
-                else:
-                    required_titles = list(req)
-            normalized_required = set([normalize_title_for_otr(t) for t in required_titles])
-            
-            def count_matches(seq_idx:int) -> int:
-                try:
-                    seq = full_sequences[seq_idx]
-                    # 프롬프트 길이는 시퀀스별로 계산 필요
-                    p_len = prompt_lengths[seq_idx] if seq_idx < len(prompt_lengths) else 0
-                    response_only = seq[p_len:]
-                    found = extract_titles_from_search_results_otr(response_only)
-                    normalized_found = [normalize_title_for_otr(t) for t in found]
-                    return len(set(normalized_found) & normalized_required)
-                except Exception:
-                    return 0
-            
-            match_counts = {seq_idx: count_matches(seq_idx) for seq_idx, _ in group_scores}
-            
-            # 먼저 전부 0점 여부 판정
-            all_zero_group = True
-            for _, sc in group_scores:
-                if sc != 0.0:
-                    all_zero_group = False
-                    break
-
-            # 2) 그룹에서 최고 점수를 받은 시퀀스를 대표로 선택
-            best_pair = max(group_scores, key=lambda x: (x[1], -x[0])) if group_scores else (sequence_indices[0], 0.0)
-            best_seq_idx, _ = best_pair
-
-            seq = full_sequences[best_seq_idx]
-            sf_meta = supporting_facts_list[best_seq_idx]
-            if isinstance(sf_meta, dict) and 'supporting_facts' in sf_meta:
-                seq_supporting_facts = sf_meta['supporting_facts']
-            else:
-                seq_supporting_facts = sf_meta
-
-            prompt_length = prompt_lengths[best_seq_idx] if best_seq_idx < len(prompt_lengths) else 0
-            cut_point = find_optimal_truncation_point(seq, seq_supporting_facts, prompt_length, debug=False)
-            truncated_sequence = seq[:cut_point]
-            remaining_searches = get_remaining_searches(truncated_sequence, max_search_nums, prompt_length)
-
-            truncated_prompts = [truncated_sequence for _ in range(rollout_n)] if rollout_n > 0 else []
-            remaining_search_list = [remaining_searches for _ in range(rollout_n)] if rollout_n > 0 else []
-            truncated_sources = [best_seq_idx for _ in range(rollout_n)] if rollout_n > 0 else []
-
-            best_supporting_facts_meta = sf_meta
-            if isinstance(best_supporting_facts_meta, dict) and 'supporting_facts' in best_supporting_facts_meta:
-                best_supporting_facts = best_supporting_facts_meta['supporting_facts']
-            else:
-                best_supporting_facts = best_supporting_facts_meta
-
-            # 해당 그룹의 대표 ground_truth 선택 (첫 시퀀스 기준)
-            group_gt = ground_truths[sequence_indices[0]] if sequence_indices and sequence_indices[0] < len(ground_truths) else ""
-
-            # 그룹 내 최저점 시퀀스 인덱스 계산 (안정적 교체용)
-            worst_sequence_idx = None
-            try:
-                worst_pair = min(group_scores, key=lambda x: x[1]) if group_scores else None
-                worst_sequence_idx = worst_pair[0] if worst_pair is not None else None
-            except Exception:
-                worst_sequence_idx = None
-            
+            all_zero_group = all(sc == 0.0 for _, sc in group_scores)
             score_map = {seq_idx: score for seq_idx, score in group_scores}
-            original_scores = [score_map.get(seq_idx, 0.0) for seq_idx in sequence_indices]
-            original_sequences = [full_sequences[seq_idx] for seq_idx in sequence_indices]
+
+            per_sequence_entries = []
+            for seq_idx in sequence_indices:
+                original_sequence = full_sequences[seq_idx]
+                original_score = score_map.get(seq_idx, 0.0)
+
+                if seq_idx < len(supporting_facts_list):
+                    sf_meta = supporting_facts_list[seq_idx]
+                else:
+                    sf_meta = {}
+
+                if isinstance(sf_meta, dict) and 'supporting_facts' in sf_meta:
+                    seq_supporting_facts = sf_meta['supporting_facts']
+                else:
+                    seq_supporting_facts = sf_meta
+
+                prompt_length = prompt_lengths[seq_idx] if seq_idx < len(prompt_lengths) else 0
+                cut_point = find_optimal_truncation_point(original_sequence, seq_supporting_facts, prompt_length, debug=False)
+                truncated_sequence = original_sequence[:cut_point]
+                remaining_searches = get_remaining_searches(truncated_sequence, max_search_nums, prompt_length)
+
+                seq_ground_truth = ground_truths[seq_idx] if seq_idx < len(ground_truths) else ""
+
+                per_sequence_entries.append({
+                    'seq_idx': seq_idx,
+                    'original_sequence': original_sequence,
+                    'original_score': original_score,
+                    'supporting_facts_meta': sf_meta,
+                    'supporting_facts_payload': seq_supporting_facts if seq_supporting_facts else {},
+                    'ground_truth': seq_ground_truth,
+                    'truncated_prompt': truncated_sequence,
+                    'remaining_searches': remaining_searches,
+                    'prompt_length': prompt_length
+                })
             
+            default_ground_truth = ground_truths[sequence_indices[0]] if sequence_indices and sequence_indices[0] < len(ground_truths) else ""
+            default_supporting_meta = supporting_facts_list[sequence_indices[0]] if sequence_indices else {}
+
             groups_to_resample.append({
                 'prompt_id': prompt_id,
                 'original_indices': sequence_indices,
-                'best_sequence_idx': best_seq_idx,
-                'worst_sequence_idx': worst_sequence_idx,
-                'truncated_prompt': truncated_prompts[0] if truncated_prompts else truncated_sequence,
-                'truncated_prompts': truncated_prompts,
-                'truncated_prompt_sources': truncated_sources,
-                'supporting_facts': best_supporting_facts_meta,
-                'remaining_searches': remaining_searches,
-                'remaining_searches_list': remaining_search_list,
+                'per_sequence': per_sequence_entries,
                 'max_score': max_score,
-                'prompt_length': prompt_length,
                 'all_zero': all_zero_group,
-                'ground_truth': group_gt,
-                'original_scores': original_scores,
-                'original_sequences': original_sequences
+                'default_ground_truth': default_ground_truth,
+                'default_supporting_facts': default_supporting_meta,
+                'original_scores': [score_map.get(seq_idx, 0.0) for seq_idx in sequence_indices]
             })
     
     return groups_to_resample, final_sequences, final_supporting_facts
@@ -746,42 +701,39 @@ class vLLMRollout(BaseRollout):
         
         # Starting batch limited search resampling
         
-        # 1️⃣ 모든 그룹의 정보를 배치로 준비
+        # 1️⃣ 모든 그룹의 정보를 배치로 준비 (각 시퀀스별 메타 포함)
         all_truncated_input_ids = []
         all_remaining_searches = []
         all_group_metadata = []
         sequence_to_group_map = []  # 각 시퀀스가 어느 그룹에 속하는지 매핑
         
         for group_idx, group_info in enumerate(groups_to_resample):
-            truncated_prompts = group_info.get('truncated_prompts')
-            remaining_list = group_info.get('remaining_searches_list')
+            per_sequence_entries = group_info.get('per_sequence', [])
             
-            if truncated_prompts and len(truncated_prompts) > 0:
-                prompts_for_group = list(truncated_prompts)
-                if remaining_list and len(remaining_list) == len(prompts_for_group):
-                    remaining_for_group = list(remaining_list)
-                else:
-                    fallback_remaining = group_info.get('remaining_searches', 0)
-                    remaining_for_group = [fallback_remaining] * len(prompts_for_group)
+            if per_sequence_entries:
+                for seq_meta in per_sequence_entries:
+                    prompt_str = seq_meta.get('truncated_prompt', "")
+                    truncated_input_ids = self.tokenizer.encode(prompt_str, add_special_tokens=False)
+                    remaining_budget = seq_meta.get('remaining_searches', group_info.get('remaining_searches', 0))
+                    all_truncated_input_ids.append(truncated_input_ids)
+                    all_remaining_searches.append(remaining_budget)
+                    all_group_metadata.append({
+                        'group_info': group_info,
+                        'sequence_meta': seq_meta,
+                        'group_idx': group_idx
+                    })
+                    sequence_to_group_map.append(group_idx)
             else:
-                prompts_for_group = [group_info['truncated_prompt']] * current_n
-                remaining_for_group = [group_info['remaining_searches']] * current_n
-            
-            if len(prompts_for_group) < current_n:
-                extend_prompt = prompts_for_group[-1]
-                extend_remaining = remaining_for_group[-1] if remaining_for_group else group_info.get('remaining_searches', 0)
-                while len(prompts_for_group) < current_n:
-                    prompts_for_group.append(extend_prompt)
-                    remaining_for_group.append(extend_remaining)
-            elif len(prompts_for_group) > current_n:
-                prompts_for_group = prompts_for_group[:current_n]
-                remaining_for_group = remaining_for_group[:current_n]
-            
-            for prompt_str, rem in zip(prompts_for_group, remaining_for_group):
+                prompt_str = group_info.get('truncated_prompt', "")
                 truncated_input_ids = self.tokenizer.encode(prompt_str, add_special_tokens=False)
+                remaining_budget = group_info.get('remaining_searches', 0)
                 all_truncated_input_ids.append(truncated_input_ids)
-                all_remaining_searches.append(rem)
-                all_group_metadata.append(group_info)
+                all_remaining_searches.append(remaining_budget)
+                all_group_metadata.append({
+                    'group_info': group_info,
+                    'sequence_meta': None,
+                    'group_idx': group_idx
+                })
                 sequence_to_group_map.append(group_idx)
         
         # 2️⃣ 배치 샘플링 파라미터 설정
@@ -883,40 +835,68 @@ class vLLMRollout(BaseRollout):
         
         # 🎯 그룹별로 결과 정리
         grouped_by_idx = {}
-        for i, (response_str, group_idx, group_info) in enumerate(zip(final_response_strs, sequence_to_group_map, all_group_metadata)):
+        for i, meta in enumerate(all_group_metadata):
+            group_idx = meta.get('group_idx')
+            ginfo = meta.get('group_info')
+            seq_meta = meta.get('sequence_meta')
+            response_str = final_response_strs[i] if i < len(final_response_strs) else ""
+            prefix_str = current_prefix_list[i] if i < len(current_prefix_list) else ""
+
             if group_idx not in grouped_by_idx:
                 grouped_by_idx[group_idx] = {
-                    'group_info': group_info,
+                    'group_info': ginfo,
                     'responses': [],
-                    'prefixes': []
+                    'prefixes': [],
+                    'sequence_meta_list': []
                 }
             grouped_by_idx[group_idx]['responses'].append(response_str)
-            grouped_by_idx[group_idx]['prefixes'].append(current_prefix_list[i] if i < len(current_prefix_list) else "")
+            grouped_by_idx[group_idx]['prefixes'].append(prefix_str)
+            grouped_by_idx[group_idx]['sequence_meta_list'].append(seq_meta)
         
         # 🧮 재샘플링 응답 점수 계산 및 액션 도출
         actions = {}
         for group_idx, data in grouped_by_idx.items():
             ginfo = data['group_info']
             responses = data['responses']
-            truncated_prompt = ginfo['truncated_prompt']
-            supporting_facts = ginfo['supporting_facts']
-            ground_truth = ginfo.get('ground_truth', "")
             prefixes = data.get('prefixes', [])
-            
-            # 후보 전체 시퀀스 구성 및 점수 (누적된 프리픽스 + 최신 응답)
-            if prefixes and len(prefixes) == len(responses):
-                candidate_full_sequences = [p + r for p, r in zip(prefixes, responses)]
-            else:
-                candidate_full_sequences = [truncated_prompt + r for r in responses]
+            sequence_meta_list = data.get('sequence_meta_list', [])
+
+            candidate_full_sequences = []
             candidate_scores = []
-            for seq in candidate_full_sequences:
+            original_scores = []
+            final_scores = []
+            replacements = []
+            skipped_candidates = []
+
+            for idx_entry, response_str in enumerate(responses):
+                prefix = prefixes[idx_entry] if idx_entry < len(prefixes) else ""
+                seq_meta = sequence_meta_list[idx_entry] if idx_entry < len(sequence_meta_list) else None
+                candidate_sequence = prefix + response_str
+                candidate_full_sequences.append(candidate_sequence)
+
+                if seq_meta is not None:
+                    seq_idx = seq_meta.get('seq_idx')
+                    original_score = float(seq_meta.get('original_score', 0.0))
+                    supporting_payload = seq_meta.get('supporting_facts_payload', {})
+                    ground_truth = seq_meta.get('ground_truth', ginfo.get('default_ground_truth', ginfo.get('ground_truth', "")))
+                else:
+                    seq_idx = ginfo.get('original_indices', [None] * len(responses))[idx_entry] if idx_entry < len(ginfo.get('original_indices', [])) else None
+                    original_score_list = ginfo.get('original_scores', [])
+                    original_score = float(original_score_list[idx_entry]) if idx_entry < len(original_score_list) else 0.0
+                    supporting_meta = ginfo.get('default_supporting_facts', {})
+                    if isinstance(supporting_meta, dict) and 'supporting_facts' in supporting_meta:
+                        supporting_payload = supporting_meta['supporting_facts']
+                    else:
+                        supporting_payload = supporting_meta if supporting_meta else {}
+                    ground_truth = ginfo.get('default_ground_truth', ginfo.get('ground_truth', ""))
+
                 try:
                     extra_info = {
-                        'supporting_facts': supporting_facts['supporting_facts'] if isinstance(supporting_facts, dict) and 'supporting_facts' in supporting_facts else (supporting_facts if supporting_facts else {}),
+                        'supporting_facts': supporting_payload if supporting_payload else {},
                         'trainer_config': {'give_partial_reward': True}
                     }
-                    score = compute_score(
-                        solution_str=seq,
+                    candidate_score = compute_score(
+                        solution_str=candidate_sequence,
                         ground_truth=ground_truth,
                         method='strict',
                         format_score=0.5,
@@ -924,89 +904,46 @@ class vLLMRollout(BaseRollout):
                         extra_info=extra_info
                     ) if HOTPOTQA_AVAILABLE else 0.0
                 except Exception:
-                    score = 0.0
-                candidate_scores.append(score)
-            
-            original_indices = ginfo.get('original_indices', [])
-            original_scores_input = ginfo.get('original_scores', [])
-            original_entries = []
-            for local_idx, seq_idx in enumerate(original_indices):
-                score = float(original_scores_input[local_idx]) if local_idx < len(original_scores_input) else 0.0
-                original_entries.append({
-                    'seq_idx': seq_idx,
-                    'score': score,
-                    'local_idx': local_idx
-                })
-            original_entries_sorted = sorted(original_entries, key=lambda x: (x['score'], x['seq_idx']))
-            original_scores_sorted = [entry['score'] for entry in original_entries_sorted]
-            sum_before = sum(original_scores_sorted)
-            
-            candidate_entries = []
-            for cand_idx, (cand_seq, cand_score) in enumerate(zip(candidate_full_sequences, candidate_scores)):
-                candidate_entries.append({
-                    'score': float(cand_score),
-                    'sequence': cand_seq,
-                    'candidate_idx': cand_idx
-                })
-            candidate_entries.sort(key=lambda x: (x['score'], -x['candidate_idx']), reverse=True)
-            candidate_scores_sorted = [entry['score'] for entry in candidate_entries]
-            
-            score_precision = 6
-            existing_scores = {round(score, score_precision) for score in original_scores_sorted}
-            replacements = []
-            skipped_candidates = []
-            
-            for cand in candidate_entries:
-                norm_score = round(cand['score'], score_precision)
-                if norm_score in existing_scores:
-                    skipped_candidates.append({'score': cand['score'], 'reason': 'duplicate_score'})
-                    continue
-                
-                target_entry = None
-                for entry in original_entries_sorted:
-                    if entry.get('used'):
-                        continue
-                    if cand['score'] > entry['score']:
-                        target_entry = entry
-                        break
-                
-                if target_entry is None:
-                    skipped_candidates.append({'score': cand['score'], 'reason': 'no_improvement'})
-                    continue
-                
-                delta = cand['score'] - target_entry['score']
-                target_entry['used'] = True
-                target_entry['final_score'] = cand['score']
-                replacement = {
-                    'target_index': target_entry['seq_idx'],
-                    'target_score': target_entry['score'],
-                    'candidate_sequence': cand['sequence'],
-                    'candidate_score': cand['score'],
-                    'delta': delta
-                }
-                replacements.append(replacement)
-                existing_scores.add(norm_score)
-            
-            final_scores_sorted = sorted([entry.get('final_score', entry['score']) for entry in original_entries_sorted])
-            sum_after = sum(final_scores_sorted)
-            
+                    candidate_score = 0.0
+
+                candidate_scores.append(float(candidate_score))
+                original_scores.append(original_score)
+
+                if seq_idx is not None and candidate_score > original_score:
+                    delta = float(candidate_score - original_score)
+                    replacements.append({
+                        'target_index': seq_idx,
+                        'target_score': float(original_score),
+                        'candidate_sequence': candidate_sequence,
+                        'candidate_score': float(candidate_score),
+                        'delta': delta
+                    })
+                    final_scores.append(float(candidate_score))
+                else:
+                    if seq_idx is not None and candidate_score <= original_score:
+                        skipped_candidates.append({'score': float(candidate_score), 'reason': 'no_improvement'})
+                    final_scores.append(float(original_score))
+
+            sum_before = float(sum(original_scores))
+            sum_after = float(sum(final_scores))
             prompt_id = ginfo.get('prompt_id')
+
             picked_pairs_str = [f"{rep['target_score']:.3f}->{rep['candidate_score']:.3f}" for rep in replacements]
-            skipped_str = [f"{item['score']:.3f}({item['reason']})" for item in skipped_candidates]
-            print(f"[OTR][Group {prompt_id}] original={[round(s, 3) for s in original_scores_sorted]} candidates={[round(s, 3) for s in candidate_scores_sorted]}")
+            skipped_str = [f"{item['score']:.3f}({item['reason']})" for item in skipped_candidates] if skipped_candidates else []
+            print(f"[OTR][Group {prompt_id}] original={[round(s, 3) for s in original_scores]} candidates={[round(s, 3) for s in candidate_scores]}")
             print(f"      picked={picked_pairs_str if picked_pairs_str else '[]'} skipped={skipped_str if skipped_str else '[]'} sums: before={sum_before:.3f}, after={sum_after:.3f}")
-            
+
             plan_summary = {
                 'prompt_id': prompt_id,
-                'original_scores_sorted': [float(s) for s in original_scores_sorted],
-                'candidate_scores_sorted': [float(s) for s in candidate_scores_sorted],
-                'final_scores_sorted': [float(s) for s in final_scores_sorted],
+                'original_scores_sorted': [float(s) for s in original_scores],
+                'candidate_scores_sorted': [float(s) for s in candidate_scores],
+                'final_scores_sorted': [float(s) for s in final_scores],
                 'picked_pairs': [{'old': float(rep['target_score']), 'new': float(rep['candidate_score']), 'delta': float(rep['delta'])} for rep in replacements],
                 'skipped_candidates': [{'score': float(item['score']), 'reason': item['reason']} for item in skipped_candidates],
-                'sum_before': float(sum_before),
-                'sum_after': float(sum_after)
+                'sum_before': sum_before,
+                'sum_after': sum_after
             }
-            
+
             if replacements:
                 actions[group_idx] = {
                     'group_info': ginfo,

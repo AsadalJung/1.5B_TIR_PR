@@ -10,16 +10,12 @@ OTR은 저품질 롤아웃을 동일한 배치 형태를 유지한 상태로 교
 ## 알고리즘 흐름
 1. **점수 집계**: `new_otr_resampling_logic`이 `score_sequences_simple`을 호출해 시퀀스별 점수를 계산하고, `supporting_facts[i]['original_prompt_id']`를 기준으로 그룹화합니다.
 2. **그룹 필터링**: 그룹 내 최고 점수가 `score_threshold`(기본 1.0) 미만인 경우에만 재샘플링 후보로 남깁니다.
-3. **후보 선택**  
-   - 0점보다 큰 기존 시퀀스들만 골라 각각 `find_optimal_truncation_point`로 절단한 뒤 재샘플링 프롬프트로 사용합니다.  
-   - 긍정 프롬프트 수가 `rollout_n`보다 적으면 최고 점수 절단본을 복제해 채우고, 많으면 상위 점수부터 잘라냅니다.  
-   - 오리지널 그룹 점수는 작은 순으로 정렬하고, 재샘플링된 점수는 큰 순으로 정렬합니다.  
-   - 새 점수가 이미 그룹에 존재하는 값이면 스킵하고, 그렇지 않다면 가장 작은 원본 점수부터 교체합니다.  
-   - 항상 교체 전보다 총합이 커지며 분포가 더 다양해지도록 하며, 모든 후보 점수가 0이면 해당 그룹은 건너뜁니다.
-4. **최적 절단**: `find_optimal_truncation_point`가 `</search_result>` 블록을 따라가며 필요한 지원 사실을 모두 수집한 지점을 찾고, 그 지점까지의 prefix만 남겨 저품질 suffix를 잘라냅니다.
-5. **검색 횟수 관리**: `get_remaining_searches`가 `max_search_nums`를 초과하지 않도록 남은 검색 횟수를 계산해 무한 루프를 방지합니다.
-6. **배치 재샘플링**: `_perform_batch_limited_search_resampling`이 제한된 재생성을 실행하고 각 그룹별로 `replace_all`, `replace_one`, `no_change` 중 하나의 액션을 반환합니다. 새 시퀀스를 추가하지 않고 기존 항목만 교체합니다.
-7. **메타데이터 재구성**: 교체된 시퀀스를 원래의 `(prefix, response)` 쌍으로 다시 나누고, 지원 사실·정답 정렬 등 후속 학습이 필요로 하는 부가 정보를 재정렬합니다.
+3. **시퀀스별 절단/준비**  
+   - 후보 그룹 내 모든 시퀀스가 각각 `find_optimal_truncation_point`로 절단됩니다.  
+   - 절단된 prefix, 남은 검색 횟수(`get_remaining_searches`), 원본 점수, 지원 사실, 정답 등을 시퀀스 단위로 저장해 이후 재생성에 사용합니다.
+4. **배치 재샘플링**: `_perform_batch_limited_search_resampling`이 절단된 시퀀스들을 한 배치로 묶어 재검색/재생성을 수행합니다. 각 시퀀스는 자신의 검색 잔여량을 따로 추적하며, 재생성 결과를 개별적으로 채점합니다.
+5. **교체 결정**: 재샘플 결과가 해당 시퀀스의 기존 점수보다 높을 때만 교체합니다. 향상되지 않은 시퀀스는 그대로 유지되며 `no_improvement` 사유로 로그에 남습니다.
+6. **메타데이터 재구성**: 교체된 시퀀스를 다시 `(prefix, response)`로 분해하고, 지원 사실·정답 정렬 정보를 업데이트한 뒤 `non_tensor_batch`에 `otr_replaced_flags`, `otr_group_ids`, `otr_group_resampled_flags`, `otr_replacement_summary` 등을 기록합니다.
 
 ## 디버깅/출력 신호
 - `non_tensor_batch['otr_replaced_flags']`: 각 시퀀스가 재샘플링으로 교체됐는지 여부.
@@ -54,10 +50,10 @@ Before OTR (prompt 7)
 Truncation: find_optimal_truncation_point(seq[22])가 두 번째 </search_result> 블록까지 prefix를 유지하고 검색 가능 횟수 2회를 남깁니다.
 Batch resampling: replace_one 액션을 선택해 seq[21]만 새로 생성합니다.
 
-After OTR
+After OTR (all sequences resampled individually)
   seq[21]' score=0.85 matches=['Lincoln Memorial', 'Reflecting Pool']
-  seq[22]   그대로 유지
-  seq[23]   그대로 유지
+  seq[22]' score=0.42 matches=['Lincoln Memorial']     # 기존 0.3에서 향상 → 교체
+  seq[23]   그대로 유지                               # 향상 실패, no_improvement
 
 Debug snapshot
   otr_replaced_flags[21:24]    -> [True, False, False]

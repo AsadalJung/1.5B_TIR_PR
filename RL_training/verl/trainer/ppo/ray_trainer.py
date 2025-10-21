@@ -1440,6 +1440,17 @@ class RayPPOTrainer(object):
                                 # 그룹의 OTR 상태 추정: prompt_id 기반 플래그를 uid와 매핑하기 어렵다면, 해당 그룹 인덱스들의 flag에 OR
                                 was_resampled = False
                                 was_replaced = False
+                                prompt_id_for_group = None
+                                if otr_group_ids is not None:
+                                    for i in indices:
+                                        try:
+                                            gid_raw = otr_group_ids[i]
+                                            if gid_raw is None:
+                                                continue
+                                            prompt_id_for_group = int(gid_raw)
+                                            break
+                                        except Exception:
+                                            continue
                                 if otr_resampled_flags is not None and otr_replaced_flags is not None:
                                     for i in indices:
                                         try:
@@ -1506,13 +1517,20 @@ class RayPPOTrainer(object):
                                         sf_info = f"(error: {e})"
                                         gt_info = f"(error: {e})"
                                 
-                                print(f"   Group {uid}: {len(indices)} sequences, max score: {max_score:.3f} [{status_str}]")
+                                if prompt_id_for_group is not None:
+                                    print(f"   Group {uid} (prompt_id={prompt_id_for_group}): {len(indices)} sequences, max score: {max_score:.3f} [{status_str}]")
+                                else:
+                                    print(f"   Group {uid}: {len(indices)} sequences, max score: {max_score:.3f} [{status_str}]")
                                 print(f"     SF: {sf_info}")
                                 print(f"     GT: {gt_info}")
                                 print(f"     Scores: {[f'{s:.2f}' for s in group_scores]}")
                                 
                                 if isinstance(otr_plan_summary_dict, dict):
-                                    summary = otr_plan_summary_dict.get(str(uid))
+                                    summary = None
+                                    if prompt_id_for_group is not None:
+                                        summary = otr_plan_summary_dict.get(str(prompt_id_for_group))
+                                    if summary is None:
+                                        summary = otr_plan_summary_dict.get(str(uid))
                                     if summary:
                                         picked_pairs = summary.get('picked_pairs', [])
                                         if picked_pairs:
