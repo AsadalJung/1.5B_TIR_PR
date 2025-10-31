@@ -261,7 +261,10 @@ class ActorRolloutRefWorker(Worker):
 
         # TODO: add more optimizer args into config
         if role == 'actor':
-            from verl.utils.torch_functional import get_constant_schedule_with_warmup
+            from verl.utils.torch_functional import (
+                get_constant_schedule_with_warmup,
+                get_cosine_schedule_with_warmup,
+            )
             actor_optimizer = optim.AdamW(actor_module_fsdp.parameters(),
                                           lr=optim_config.lr,
                                           betas=optim_config.get('betas', (0.9, 0.999)),
@@ -273,8 +276,21 @@ class ActorRolloutRefWorker(Worker):
 
             print(f'Total steps: {total_steps}, num_warmup_steps: {num_warmup_steps}')
 
-            actor_lr_scheduler = get_constant_schedule_with_warmup(optimizer=actor_optimizer,
-                                                                   num_warmup_steps=num_warmup_steps)
+            warmup_style = optim_config.get('warmup_style', 'constant')
+            min_lr_ratio = optim_config.get('min_lr_ratio', 0.0)
+            cosine_num_cycles = optim_config.get('cosine_num_cycles', 0.5)
+
+            if warmup_style == 'cosine':
+                assert total_steps > 0, 'total_training_steps must be > 0 to use cosine scheduler.'
+                actor_lr_scheduler = get_cosine_schedule_with_warmup(
+                    optimizer=actor_optimizer,
+                    num_warmup_steps=num_warmup_steps,
+                    num_training_steps=total_steps,
+                    min_lr_ratio=min_lr_ratio if min_lr_ratio is not None else 0.0,
+                    num_cycles=cosine_num_cycles)
+            else:
+                actor_lr_scheduler = get_constant_schedule_with_warmup(optimizer=actor_optimizer,
+                                                                       num_warmup_steps=num_warmup_steps)
         else:
             actor_optimizer = None
             actor_lr_scheduler = None
@@ -734,9 +750,26 @@ class CriticWorker(Worker):
 
         print(f'Total steps: {total_steps}, num_warmup_steps: {num_warmup_steps}')
 
-        from verl.utils.torch_functional import get_constant_schedule_with_warmup
-        critic_lr_scheduler = get_constant_schedule_with_warmup(optimizer=critic_optimizer,
-                                                                num_warmup_steps=num_warmup_steps)
+        from verl.utils.torch_functional import (
+            get_constant_schedule_with_warmup,
+            get_cosine_schedule_with_warmup,
+        )
+
+        warmup_style = config.optim.get('warmup_style', 'constant')
+        min_lr_ratio = config.optim.get('min_lr_ratio', 0.0)
+        cosine_num_cycles = config.optim.get('cosine_num_cycles', 0.5)
+
+        if warmup_style == 'cosine':
+            assert total_steps > 0, 'total_training_steps must be > 0 to use cosine scheduler.'
+            critic_lr_scheduler = get_cosine_schedule_with_warmup(
+                optimizer=critic_optimizer,
+                num_warmup_steps=num_warmup_steps,
+                num_training_steps=total_steps,
+                min_lr_ratio=min_lr_ratio if min_lr_ratio is not None else 0.0,
+                num_cycles=cosine_num_cycles)
+        else:
+            critic_lr_scheduler = get_constant_schedule_with_warmup(optimizer=critic_optimizer,
+                                                                    num_warmup_steps=num_warmup_steps)
 
         return critic_module, critic_optimizer, critic_lr_scheduler
 

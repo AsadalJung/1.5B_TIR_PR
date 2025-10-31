@@ -101,12 +101,16 @@ class NaiveRewardManager:
             #         ground_truth=ground_truth,
             #         extra_info=extra_info,
             #     )
-            score = self.compute_score(
-                data_source=data_source,
-                solution_str=sequences_str,
-                ground_truth=ground_truth,
-                extra_info=extra_info,
-            )
+            if is_gold_sequence:
+                extra_info['is_gold_sequence'] = True
+                score = 1.0
+            else:
+                score = self.compute_score(
+                    data_source=data_source,
+                    solution_str=sequences_str,
+                    ground_truth=ground_truth,
+                    extra_info=extra_info,
+                )
             
             
             # 점수와 골드 플래그 저장
