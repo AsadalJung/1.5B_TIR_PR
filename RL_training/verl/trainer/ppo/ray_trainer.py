@@ -942,10 +942,28 @@ class RayPPOTrainer(object):
             
             gold_temp_batch = DataProto()
             gold_temp_batch.batch = TensorDict(gold_batch_dict, batch_size=1)
-            gold_temp_batch.non_tensor_batch = {
-                key: (values[:1] if hasattr(values, '__len__') and len(values) >= 1 else values)
-                for key, values in temp_batch.non_tensor_batch.items()
-            }
+            gold_temp_batch.non_tensor_batch = {}
+            for key, values in temp_batch.non_tensor_batch.items():
+                if hasattr(values, '__len__') and len(values) >= 1:
+                    sliced = values[:1]
+                    if hasattr(sliced, 'copy'):
+                        sliced = sliced.copy()
+                    else:
+                        sliced = deepcopy(sliced)
+                    gold_temp_batch.non_tensor_batch[key] = sliced
+                else:
+                    gold_temp_batch.non_tensor_batch[key] = values
+
+            if 'is_gold_sequence_flags' in gold_temp_batch.non_tensor_batch:
+                flags = gold_temp_batch.non_tensor_batch['is_gold_sequence_flags']
+                if isinstance(flags, np.ndarray) and flags.size >= 1:
+                    flags = flags.astype(object, copy=False)
+                    flags[0] = True
+                    gold_temp_batch.non_tensor_batch['is_gold_sequence_flags'] = flags
+                else:
+                    gold_temp_batch.non_tensor_batch['is_gold_sequence_flags'] = np.array([True], dtype=object)
+            else:
+                gold_temp_batch.non_tensor_batch['is_gold_sequence_flags'] = np.array([True], dtype=object)
             
             gold_scores = self.reward_fn(gold_temp_batch)
             gold_score = gold_scores.sum(-1).item()  # 스칼라
