@@ -14,6 +14,13 @@
 
 ---
 
+## 참고 자료
+- 데이터 필드 상세 예시는 `../dataset_structure.md`를 확인하세요.
+- `scripts/eval/` 폴더에는 모델 간 비교 리포트를 생성하는 스크립트가 포함되어 있습니다.
+- 추가 실험 로그는 `otr.md`, `AGENTS.md`에 스냅샷으로 정리돼 있습니다.
+
+궁금한 점이나 새로운 실험 아이디어가 있으면 미팅에서 자유롭게 공유해주세요! 😊
+
 ## 데이터셋
 훈련과 평가에 사용하는 모든 파케이(Parquet) 파일은 `data/processed`에 저장되어 있습니다. 컬럼 구조는 `../dataset_structure.md`에 예시와 함께 정리되어 있으며, 여기서는 핵심만 요약합니다.
 
@@ -41,6 +48,8 @@
 ---
 
 ## 실행 스크립트
+
+> 주의: 실험을 기록하려면 셸에서 `export WANDB_API_KEY=...`로 키를 직접 설정하세요. 스크립트에 키를 하드코딩하지 않습니다.
 
 ### GRPO Stage 3 (SFT-free 설정)
 파일: `scripts/run_grpo_sequence_parallel_stage3.sh`
@@ -76,9 +85,32 @@ python3 -m verl.trainer.main_ppo \
 
 > Stage1/Stage2 스크립트도 같은 디렉터리에 있으며, SFT 모델 기반 실험을 재현할 때 참조할 수 있습니다.
 
+#### SFT-free Gold Warmup 절차
+1. 골드 응답 4개만 포함한 warmup을 20 step 정도 수행합니다. 아래 예시처럼 Hydra override를 추가해 실행합니다.
+   ```bash
+   python3 -m verl.trainer.main_ppo \
+       ... \
+       +data.add_gold_sequence=True \
+       data.train_batch_size=4 \
+       actor_rollout_ref.actor.optim.lr=3e-5 \
+       trainer.total_training_steps=20 \
+       trainer.total_epochs=1 \
+       +trainer.val_before_train=False
+   ```
+2. Validation을 수동으로 돌리거나 `trainer.test_freq`를 줄여 reward가 0에서 벗어나는 순간을 확인한 뒤 바로 종료합니다.
+3. 생성된 체크포인트(예: `checkpoints/verl_grpo_hotpotqa/.../global_step_20/actor`)를 Stage1/2/3 실험의 초기 모델로 사용합니다.
+   - Warmup 동안 KL 페널티는 끄고 (`actor_rollout_ref.actor.use_kl_loss=True` 유지하되 KL 계수는 작음) gold 응답이 `_replace_with_gold_sequence` 로직을 통해 각 GRPO 그룹에 주입됩니다.
+
 ### 평가 스크립트
 - `scripts/generate_response.sh`: HuggingFace 형식 체크포인트를 로드해 `test.parquet`에 대한 응답을 생성합니다.
 - `scripts/eval/`: 생성 결과를 분석(EM/PR 등)하는 파이썬 스크립트 모음.
+- `scripts/model_merger.py`: 분산 체크포인트(예: `model_world_size_*_rank_*.pt`)를 HuggingFace 호환 포맷으로 합칩니다.
+  ```bash
+  python3 scripts/model_merger.py \
+      --local_dir checkpoints/verl_grpo_hotpotqa/GRPO+PR+OTR_v2/global_step_20/actor \
+      --hf_upload_path your-hf-id/AutoCoA-GRPO
+  ```
+  `--hf_upload_path`는 선택 옵션입니다. 지정하면 동일한 파이썬 프로세스에서 Hugging Face Hub로 바로 업로드합니다.
 
 ---
 
@@ -134,10 +166,3 @@ verl/
 - `give_partial_reward=True`일 때만 위의 부분 보상 로직이 적용되며, validation(또는 부분 보상 OFF 실험)에서는 정답 완벽 일치 시에만 1점을 부여합니다.
 
 ---
-
-## 참고 자료
-- 데이터 필드 상세 예시는 `../dataset_structure.md`를 확인하세요.
-- `scripts/eval/` 폴더에는 모델 간 비교 리포트를 생성하는 스크립트가 포함되어 있습니다.
-- 추가 실험 로그는 `otr.md`, `AGENTS.md`에 스냅샷으로 정리돼 있습니다.
-
-궁금한 점이나 새로운 실험 아이디어가 있으면 미팅에서 자유롭게 공유해주세요! 😊

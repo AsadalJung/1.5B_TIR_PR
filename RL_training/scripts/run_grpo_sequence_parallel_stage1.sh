@@ -2,7 +2,7 @@ set -x
 
 export VLLM_ATTENTION_BACKEND=XFORMERS
 export CUDA_VISIBLE_DEVICES=4,5,6,7
-export WANDB_API_KEY=578ed3160a5c29138d67638292f312cefa62a212
+# export WANDB_API_KEY=xxxx  # Set manually before launching if you log to Weights & Biases
 # sft + grpo (no partial reward, no OTR sampling)
 python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
