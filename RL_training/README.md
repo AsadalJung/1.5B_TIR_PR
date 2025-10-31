@@ -1,18 +1,143 @@
-# VERL Modifications
+# AutoCoA RL Training Stack
 
-In this project, we've made two major modifications to the VERL framework:
+이 리포 폴더에는 **Tool-Integrated Reasoning(TIR)**을 수행하는 1.5B급 r1 계열 모델을 RL로 튜닝하기 위한 코드와 스크립트가 정리되어 있습니다. 베이스라인은 `SFT → GRPO`이며, 여기에 **Process Reward(PR)**, **Optimal Truncation Resampling(OTR)**, **Gold warmup을 활용한 SFT-free 설정**을 순차적으로 실험했습니다.
 
-1. **Added a vllmrollout worker with search capabilities**
-2. **Implemented observation mask functionality for the PPO trainer**
+주요 실험 단계
+- SFT + GRPO (기본 Trajectory 학습)
+- SFT + GRPO + Process Reward (검색 품질·해답 품질 이중 보상)
+- SFT + GRPO + Process Reward + OTR (재샘플링 기반 탐색 안정화)
+- SFT-free GRPO 시리즈  
+  → SFT 데이터를 4건만 사용하여 KL 제약 없이 고 learning rate(20 step warmup)로 format reward를 빠르게 학습한 뒤  
+  → `GRPO`, `GRPO + PR`, `GRPO + PR + OTR`를 비교
 
-## GRPO training (via verl)
+아래 섹션들은 데이터셋 구조, 실행 스크립트, 프레임워크 구조를 순서대로 설명합니다.
 
-`run_grpo_sequence_parallel_stage1.sh` is the training code that uses the simulated environment.
+---
 
-`run_grpo_sequence_parallel_stage2.sh` is the launch script for using the real environment.
-Before using it, please modify the `baseurl` in `verl/workers/rollout/vllm_rollout/vllm_rollout_coa.py` to match the IP address and port of FlashRAG.
+## 데이터셋
+훈련과 평가에 사용하는 모든 파케이(Parquet) 파일은 `data/processed`에 저장되어 있습니다. 컬럼 구조는 `../dataset_structure.md`에 예시와 함께 정리되어 있으며, 여기서는 핵심만 요약합니다.
 
-## Evaluation
+| Split | 경로 | 샘플 수 | 용도 | 비고 |
+|-------|------|---------|------|------|
+| Train | `data/processed/hotpot_qa/CoA_data_5k_converted_gold.parquet` | 5,276 | RL 학습 | `supporting_facts`, `gold_response` 포함 |
+| Dev   | `data/processed/hotpot_qa/dev.parquet` | 400 | Validation | 부분보상 없이 strict 평가 |
+| Test  | `data/processed/all_test_data/test.parquet` | 2,936 | Offline eval | HotpotQA, 2WikiMultiHopQA 등 다중 벤치마크 혼합 |
 
-We have preprocessed the evaluation datasets. For evaluation, first use `model_merger.py` to convert the parameter files to HuggingFace format, then use `generate_response.sh` to generate responses for the test set questions, and finally use `eval_response.py` to evaluate performance.
+### Train: CoA_data_5k_converted_gold.parquet
+- `prompt`: NumPy array 형태의 chat 메시지 리스트 (`role`, `content` 필드).
+- `reward_model`: `ground_truth`(정답 텍스트)와 `style`(reward 라우팅용 태그).
+- `supporting_facts`: 검색 타이틀/문장 ID 배열. 부분 보상과 OTR에서 실제 검색 결과를 검증하는 데 사용합니다.
+- `gold_response`: 골드 체인-of-액션 응답. Gold warmup 또는 SFT-free 실험에서 `add_gold_sequence`를 통해 roll-out에 주입합니다.
 
+### Dev: dev.parquet
+- Train과 동일한 기본 컬럼을 가지지만 `supporting_facts`, `gold_response`는 없습니다.
+- `main_ppo` 내부에서 validation 시 항상 strict reward(부분 보상 OFF)로 평가합니다.
+
+### Test: all_test_data/test.parquet
+- `id`, `source_file`로 각 예제를 추적할 수 있습니다.
+- `reward_model.ground_truth`가 ndarray로 들어오는 경우가 있으므로, 파이프라인에서 `.tolist()` 처리 후 사용해야 합니다.
+- `scripts/generate_response.sh`를 통해 응답을 생성하고, `scripts/eval/` 이하의 분석 스크립트로 점수를 계산합니다.
+
+---
+
+## 실행 스크립트
+
+### GRPO Stage 3 (SFT-free 설정)
+파일: `scripts/run_grpo_sequence_parallel_stage3.sh`
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python3 -m verl.trainer.main_ppo \
+    algorithm.adv_estimator=grpo \
+    data.train_files=data/processed/hotpot_qa/CoA_data_5k_converted_gold.parquet \
+    data.val_files=data/processed/hotpot_qa/dev.parquet \
+    data.train_batch_size=24 \
+    data.max_prompt_length=1024 \
+    data.max_response_length=8192 \
+    +data.add_gold_sequence=False \
+    actor_rollout_ref.model.path=.../SFT+GRPO+PR+GOLD/global_step_20/actor/huggingface \
+    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2 \
+    actor_rollout_ref.rollout.name=vllm \
+    +actor_rollout_ref.rollout.model=search \
+    +actor_rollout_ref.rollout.use_otr_sampling=True \
+    trainer.project_name='verl_grpo_hotpotqa' \
+    trainer.experiment_name='GRPO+PR+OTR_v2' \
+    trainer.n_gpus_per_node=8 \
+    trainer.total_training_steps=430 \
+    trainer.total_epochs=2
+```
+
+핵심 설정
+- **Gold warmup 체크포인트**에서 시작 (`actor_rollout_ref.model.path`). SFT-free 설정이지만 4개의 gold 응답을 high-LR로 짧게 적응시킨 상태를 출발점으로 사용합니다.
+- `actor_rollout_ref.rollout.n=5`: GRPO 샘플 5개 생성.
+- `use_observation_mask=True`: `<search_result>` 블록을 손실에서 제외해 검색 로그가 Advantage 계산에 끼치는 영향을 제어합니다.
+- `give_partial_reward=True`: 부분 보상 활성화.
+- `rollout.use_otr_sampling=True`: vLLM OTR 재샘플링을 활성화하여 1점 미만 그룹에 대해 재생성/교체를 수행합니다.
+
+> Stage1/Stage2 스크립트도 같은 디렉터리에 있으며, SFT 모델 기반 실험을 재현할 때 참조할 수 있습니다.
+
+### 평가 스크립트
+- `scripts/generate_response.sh`: HuggingFace 형식 체크포인트를 로드해 `test.parquet`에 대한 응답을 생성합니다.
+- `scripts/eval/`: 생성 결과를 분석(EM/PR 등)하는 파이썬 스크립트 모음.
+
+---
+
+## 프레임워크 구조
+
+`verl/` 폴더는 VERL 프레임워크를 AutoCoA 실험에 맞춰 커스터마이징한 모듈입니다.
+
+```
+verl/
+├── trainer/
+│   ├── main_ppo.py
+│   ├── main_generation.py
+│   └── ppo/ray_trainer.py
+├── workers/
+│   ├── rollout/vllm_rollout/vllm_rollout_coa.py
+│   └── reward_manager/…
+└── utils/
+    └── reward_score/hotpotqa.py
+```
+
+### main_ppo.py
+- Hydra 엔트리포인트(`python -m verl.trainer.main_ppo`).
+- Ray 클러스터 초기화 후 `RayPPOTrainer`를 원격 태스크로 실행합니다.
+- 데이터 로더(`RLHFDataset`)를 생성하면서 chat template 적용, 길이 필터링, gold 응답 토큰화를 수행합니다.
+
+### RayPPOTrainer (trainer/ppo/ray_trainer.py)
+- **핵심 트레이너**. Actor/FSDP, Critic, Reference policy, (선택적으로 RewardModel)을 레이 워커로 구성합니다.
+- `compute_advantage`에서 GRPO 모드에 맞춰 uid 그룹별 어드밴티지를 계산합니다.
+- `identify_observation_mask`로 `<search_result>` 부분을 마스킹하여 observation-only 토큰을 손실과 어드밴티지에서 제외합니다.
+- `_replace_with_gold_sequence`  
+  - `+data.add_gold_sequence`가 켜진 경우, warmup gold 응답 토큰을 각 그룹에 삽입합니다.  
+  - GRPO 샘플의 reward를 계산한 뒤 골드 점수와 비교하여, 가장 낮은 시퀀스가 골드보다 열등하면 해당 시퀀스를 골드 응답으로 교체합니다.  
+  - OTR이 켜진 경우 UID 기반으로 그룹을 추적하여 재샘플링 메타데이터와 정합성을 유지합니다.
+- Validation은 항상 strict reward(부분 보상 제외)로 수행하여 검색/답변이 모두 올바른 경우에만 1점을 부여합니다.
+
+### vLLM Rollout (workers/rollout/vllm_rollout/vllm_rollout_coa.py)
+- FSDP로 랩핑된 Actor 파라미터를 vLLM 엔진으로 연결합니다 (`tensor_model_parallel_size`에 따라 분산 추론).
+- 검색 통합 로직
+  - `<begin_search>…</end_search>` 토큰을 감지하면 외부 검색 API(`BASE_URL`)를 호출해 `<search_result>…</search_result>` 블록으로 응답합니다.
+  - 검색 실패 시 graceful fallback 메시지를 넣어 학습이 계속 진행되도록 합니다.
+- **OTR(New logic)**  
+  - `score_sequences_simple`로 5-way roll-out 점수를 계산하고, 1점에 미달하는 그룹만 재샘플링 대상에 넣습니다.  
+  - `find_optimal_truncation_point`, `new_otr_resampling_logic`에서 지원근거 타이틀이 모두 등장한 지점 이후 텍스트를 잘라내거나 재생성하여 분포 붕괴를 방지합니다.  
+  - `max_search_nums`와 per-sequence 검색 budget을 추적해 필요 이상 검색하지 않도록 제어합니다.
+
+### Reward Function (utils/reward_score/hotpotqa.py)
+- Pipeline 전반에서 사용되는 HotpotQA 전용 보상 함수.
+- 평가 단계:
+  1. `</think>` 이전에 내부 추론이 있는지 확인하고, `</think>` 이후에는 검색 태그가 더 이상 등장하지 않도록 강제.
+  2. `<begin_search>` 태그 사용 여부 체크 (검색을 수행하지 않으면 0점).
+  3. `supporting_facts`와 검색 결과 타이틀 비교 → 일치율 기반 최대 0.5점.
+  4. 정답 문자열 정규화(`normalize_answer`) → 일치도에 따라 0~0.5점.
+- `give_partial_reward=True`일 때만 위의 부분 보상 로직이 적용되며, validation(또는 부분 보상 OFF 실험)에서는 정답 완벽 일치 시에만 1점을 부여합니다.
+
+---
+
+## 참고 자료
+- 데이터 필드 상세 예시는 `../dataset_structure.md`를 확인하세요.
+- `scripts/eval/` 폴더에는 모델 간 비교 리포트를 생성하는 스크립트가 포함되어 있습니다.
+- 추가 실험 로그는 `otr.md`, `AGENTS.md`에 스냅샷으로 정리돼 있습니다.
+
+궁금한 점이나 새로운 실험 아이디어가 있으면 미팅에서 자유롭게 공유해주세요! 😊

@@ -2,8 +2,8 @@ set -x
 
 export VLLM_ATTENTION_BACKEND=XFORMERS
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export WANDB_API_KEY=578ed3160a5c29138d67638292f312cefa62a212
-# sft + grpo (no gold sequence, no partial reward, no OTR sampling)
+export WANDB_API_KEY=API_KEY_HERE
+
 python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_files=data/processed/hotpot_qa/CoA_data_5k_converted_gold.parquet \
@@ -15,7 +15,7 @@ python3 -m verl.trainer.main_ppo \
     data.max_response_length=8192 \
     +data.add_gold_sequence=False \
     +data.gold_response_key=gold_response \
-    actor_rollout_ref.model.path=/workspace/jungheeyun/AutoCoA/RL_training/checkpoints/verl_grpo_hotpotqa/SFT+GRPO+PR+GOLD/global_step_20/actor/huggingface \
+    actor_rollout_ref.model.path=MODEL_PATH_HERE \
     actor_rollout_ref.actor.optim.lr=3e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2 \
