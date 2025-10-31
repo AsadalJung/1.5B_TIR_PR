@@ -51,7 +51,8 @@ import time
 import asyncio
 import httpx
 
-BASE_URL = "http://localhost:8001/retrieve"
+# Retrieval endpoint (override via RETRIEVAL_BASE_URL env var to match your retriever service)
+BASE_URL = os.environ.get("RETRIEVAL_BASE_URL", "http://localhost:8001/retrieve")
 
 # Call tool function
 def do_retrevial(text, top_k=3, return_score=True):

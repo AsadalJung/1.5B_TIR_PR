@@ -25,6 +25,7 @@ RL_training/checkpoints/
 RL_training/checkpoints_dir/
 RL_training/outputs/
 RL_training/wandb/
+RL_training/AGENTS.md
 retrieval_corpus/output/
 retrieval_corpus/flashrag/__pycache__/
 SFT_training/

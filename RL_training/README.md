@@ -17,9 +17,7 @@
 ## 참고 자료
 - 데이터 필드 상세 예시는 `../dataset_structure.md`를 확인하세요.
 - `scripts/eval/` 폴더에는 모델 간 비교 리포트를 생성하는 스크립트가 포함되어 있습니다.
-- 추가 실험 로그는 `otr.md`, `AGENTS.md`에 스냅샷으로 정리돼 있습니다.
-
-궁금한 점이나 새로운 실험 아이디어가 있으면 미팅에서 자유롭게 공유해주세요! 😊
+- OTR 로직 상세 정보/예시는 `otr.md`를 확인하세요.
 
 ## 데이터셋
 훈련과 평가에 사용하는 모든 파케이(Parquet) 파일은 `data/processed`에 저장되어 있습니다. 컬럼 구조는 `../dataset_structure.md`에 예시와 함께 정리되어 있으며, 여기서는 핵심만 요약합니다.
@@ -51,7 +49,7 @@
 
 > 주의: 실험을 기록하려면 셸에서 `export WANDB_API_KEY=...`로 키를 직접 설정하세요. 스크립트에 키를 하드코딩하지 않습니다.
 
-### GRPO Stage 3 (SFT-free 설정)
+### GRPO Stage 3 (`GRPO-PR-OTR` 설정)
 파일: `scripts/run_grpo_sequence_parallel_stage3.sh`
 
 ```bash
@@ -61,10 +59,11 @@ python3 -m verl.trainer.main_ppo \
     data.train_files=data/processed/hotpot_qa/CoA_data_5k_converted_gold.parquet \
     data.val_files=data/processed/hotpot_qa/dev.parquet \
     data.train_batch_size=24 \
+    data.val_batch_size=24 \
     data.max_prompt_length=1024 \
     data.max_response_length=8192 \
     +data.add_gold_sequence=False \
-    actor_rollout_ref.model.path=.../SFT+GRPO+PR+GOLD/global_step_20/actor/huggingface \
+    actor_rollout_ref.model.path=MODEL_PATH_HERE \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2 \
     actor_rollout_ref.rollout.name=vllm \
     +actor_rollout_ref.rollout.model=search \
@@ -73,17 +72,16 @@ python3 -m verl.trainer.main_ppo \
     trainer.experiment_name='GRPO+PR+OTR_v2' \
     trainer.n_gpus_per_node=8 \
     trainer.total_training_steps=430 \
-    trainer.total_epochs=2
+    trainer.total_epochs=2 $@
 ```
 
 핵심 설정
+- SFT-free 본 학습 단계에서는 gold 시퀀스를 끄고(`+data.add_gold_sequence=False`) 워밍업에서 만든 체크포인트만 참조합니다.
 - **Gold warmup 체크포인트**에서 시작 (`actor_rollout_ref.model.path`). SFT-free 설정이지만 4개의 gold 응답을 high-LR로 짧게 적응시킨 상태를 출발점으로 사용합니다.
 - `actor_rollout_ref.rollout.n=5`: GRPO 샘플 5개 생성.
 - `use_observation_mask=True`: `<search_result>` 블록을 손실에서 제외해 검색 로그가 Advantage 계산에 끼치는 영향을 제어합니다.
 - `give_partial_reward=True`: 부분 보상 활성화.
 - `rollout.use_otr_sampling=True`: vLLM OTR 재샘플링을 활성화하여 1점 미만 그룹에 대해 재생성/교체를 수행합니다.
-
-> Stage1/Stage2 스크립트도 같은 디렉터리에 있으며, SFT 모델 기반 실험을 재현할 때 참조할 수 있습니다.
 
 #### SFT-free Gold Warmup 절차
 1. 골드 응답 4개만 포함한 warmup을 20 step 정도 수행합니다. 아래 예시처럼 Hydra override를 추가해 실행합니다.
@@ -151,6 +149,9 @@ verl/
 - 검색 통합 로직
   - `<begin_search>…</end_search>` 토큰을 감지하면 외부 검색 API(`BASE_URL`)를 호출해 `<search_result>…</search_result>` 블록으로 응답합니다.
   - 검색 실패 시 graceful fallback 메시지를 넣어 학습이 계속 진행되도록 합니다.
+- `BASE_URL` 기본값은 `http://localhost:8001/retrieve`이며, 실제 리트리버(예: FlashRAG)가 동작하는 주소로 바꿔야 합니다.  
+  - 가장 간단한 방법은 실행 전에 `export RETRIEVAL_BASE_URL="http://<host>:<port>/retrieve"`로 환경 변수를 지정하는 것입니다.  
+  - 또는 `vllm_rollout_coa.py` 상단의 상수를 직접 수정해도 됩니다.
 - **OTR(New logic)**  
   - `score_sequences_simple`로 5-way roll-out 점수를 계산하고, 1점에 미달하는 그룹만 재샘플링 대상에 넣습니다.  
   - `find_optimal_truncation_point`, `new_otr_resampling_logic`에서 지원근거 타이틀이 모두 등장한 지점 이후 텍스트를 잘라내거나 재생성하여 분포 붕괴를 방지합니다.  
